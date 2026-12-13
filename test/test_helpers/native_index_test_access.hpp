@@ -67,21 +67,21 @@ struct NativeIndexTestAccess {
         return it == index.hllCache_.end() ? 0.0 : it->second.estimate();
     }
 
-    static void clearBlockCache(NativeIndex& index) { index.blockCache_ = BlockCache(index.blockCache_.maxBytes()); }
+    static void clearBlockCache(NativeIndex& index) { index.store_.blockCache_ = BlockCache(index.store_.blockCache_.maxBytes()); }
 
     static seastar::future<> setIndexWalReadOnly(NativeIndex& index, bool readOnly) {
-        return setWalReadOnly(*index.wal_, readOnly);
+        return setWalReadOnly(*index.store_.wal_, readOnly);
     }
 
     // Leave less than one series-creation batch before the automatic WAL flush.
     static seastar::future<> fillIndexWalNearThreshold(NativeIndex& index) {
         IndexWriteBatch batch;
         batch.put("padding", std::string(1024 * 1024 - 64, 'p'));
-        co_await index.wal_->append(batch);
+        co_await index.store_.wal_->append(batch);
     }
 
     static std::string nextSstablePath(NativeIndex& index) {
-        return index.sstFilename(index.manifest_->currentFileNumber());
+        return index.store_.sstFilename(index.store_.manifest_->currentFileNumber());
     }
 
     static seastar::future<> stagePostingsCheckpoint(NativeIndex& index) {
@@ -90,11 +90,11 @@ struct NativeIndexTestAccess {
         co_await index.kvPut(key, value.value_or(keys::encodeLocalId(0)));
     }
 
-    static seastar::future<> triggerBackgroundFlush(NativeIndex& index) { return index.maybeFlushMemTable(); }
+    static seastar::future<> triggerBackgroundFlush(NativeIndex& index) { return index.store_.maybeFlushMemTable(); }
 
     static seastar::future<> waitForBackgroundResult(NativeIndex& index) {
-        if (index.flushFuture_)
-            co_await index.flushFuture_->get_future();
+        if (index.store_.flushFuture_)
+            co_await index.store_.flushFuture_->get_future();
     }
 
     static uint32_t reserveUncommittedLocalId(NativeIndex& index, SeriesId128 id) {
@@ -131,7 +131,7 @@ struct NativeIndexTestAccess {
     }
 
     static seastar::future<seastar::semaphore_units<>> holdIndexFlush(NativeIndex& index) {
-        return seastar::get_units(index.flushMutex_, 1);
+        return seastar::get_units(index.store_.flushMutex_, 1);
     }
 
     static seastar::future<> flushWalBlocks(IndexWAL& wal) {
@@ -145,7 +145,7 @@ struct NativeIndexTestAccess {
             wal.currentPath_, readOnly ? seastar::open_flags::ro : seastar::open_flags::rw));
     }
 
-    static uint64_t walSequence(const NativeIndex& index) { return index.wal_->sequenceNumber(); }
+    static uint64_t walSequence(const NativeIndex& index) { return index.store_.wal_->sequenceNumber(); }
 
     static seastar::future<> plantLegacyPostingsCheckpoint(NativeIndex& index) {
         co_await index.kvPut(keys::encodePostingsWatermarkKey(), keys::encodeLocalId(index.localIdMap_.nextId()));
@@ -162,19 +162,15 @@ struct NativeIndexTestAccess {
             co_return std::nullopt;
         if (auto val = replayed.get(key))
             co_return std::string(*val);
-        for (auto it = index.sstableReaders_.rbegin(); it != index.sstableReaders_.rend(); ++it) {
-            auto val = co_await it->second->get(key);
-            if (val) {
-                if (*val == std::string(1, '\0'))
-                    co_return std::nullopt;
-                co_return val;
-            }
-        }
-        co_return std::nullopt;
+        // Newest first is not highest file number first: see newerFile().
+        auto val = co_await index.store_.getFromFiles(key);
+        if (val && *val == std::string(1, '\0'))
+            co_return std::nullopt;
+        co_return val;
     }
 
     static void cancelTimers(NativeIndex& index) {
-        index.walSyncTimer_.cancel();
+        index.store_.walSyncTimer_.cancel();
         index.dayBitmapFlushTimer_.cancel();
     }
 
@@ -199,7 +195,7 @@ struct NativeIndexTestAccess {
 
     // Flip twice to restore the original bytes after a real CRC read failure.
     static void flipSstableDataByte(NativeIndex& index) {
-        auto path = index.sstFilename(index.sstableReaders_.begin()->first);
+        auto path = index.store_.sstFilename(index.store_.sstableReaders_.begin()->first);
         std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
         file.exceptions(std::ios::failbit | std::ios::badbit);
         char byte = 0;
@@ -207,7 +203,7 @@ struct NativeIndexTestAccess {
         file.seekp(0);
         file.put(byte ^ 1);
         file.flush();
-        index.blockCache_ = BlockCache(index.blockCache_.maxBytes());
+        index.store_.blockCache_ = BlockCache(index.store_.blockCache_.maxBytes());
     }
 
     // Plants a persisted measurement bloom that omits some postings keys — what a

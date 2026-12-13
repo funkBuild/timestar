@@ -5,6 +5,7 @@
 #include "yield_policy.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <functional>
@@ -206,7 +207,187 @@ private:
     size_t size_ = 0;
 };
 
+// Branchless tournament (loser) tree for K-way merge when K >= 4 and tie order
+// does not need priority_queue traversal (i.e. replaceRoot == true).
+// Each advance walks strictly bottom-up with ONE branchless comparison per
+// level (half the comparisons of a binary heap, zero sibling loads, zero
+// branch mispredictions) and computes the exact runner-up timestamp along the
+// path for free.
+class LoserTree {
+public:
+    struct Node {
+        uint64_t ts;
+        uint32_t idx;
+    };
+    struct Stream {
+        const uint64_t* data;
+        size_t size;
+        size_t pos;
+    };
+
+    LoserTree(const std::vector<PartialAggregationResult*>& partials)
+        : k_(partials.size()),
+          m_(std::bit_ceil(partials.size())),
+          tree_(std::make_unique_for_overwrite<Node[]>(m_)),
+          streams_(std::make_unique_for_overwrite<Stream[]>(k_)) {
+        constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
+        std::vector<Node> winners(m_);
+        for (size_t i = 0; i < k_; ++i) {
+            const auto& ts = partials[i]->sortedTimestamps;
+            streams_[i] = {ts.data(), ts.size(), 0};
+            winners[i] = ts.empty() ? Node{kInf, static_cast<uint32_t>(i)} : Node{ts[0], static_cast<uint32_t>(i)};
+        }
+        for (size_t i = k_; i < m_; ++i) {
+            winners[i] = {kInf, static_cast<uint32_t>(i)};
+        }
+        // Bottom-up build of losers into tree_[1..m_-1].
+        std::vector<Node> cur = std::move(winners);
+        size_t base = m_ >> 1;
+        while (base > 0) {
+            for (size_t i = 0; i < base; ++i) {
+                const Node& a = cur[i * 2];
+                const Node& b = cur[i * 2 + 1];
+                if (a.ts <= b.ts) {
+                    tree_[base + i] = b;
+                    cur[i] = a;
+                } else {
+                    tree_[base + i] = a;
+                    cur[i] = b;
+                }
+            }
+            base >>= 1;
+        }
+        winTs_ = cur[0].ts;
+        winIdx_ = cur[0].idx;
+    }
+
+    LoserTree(LoserTree&& o) noexcept
+        : k_(o.k_),
+          m_(o.m_),
+          tree_(std::move(o.tree_)),
+          streams_(std::move(o.streams_)),
+          winTs_(o.winTs_),
+          winIdx_(o.winIdx_) {}
+
+    LoserTree& operator=(LoserTree&& o) noexcept {
+        k_ = o.k_;
+        m_ = o.m_;
+        tree_ = std::move(o.tree_);
+        streams_ = std::move(o.streams_);
+        winTs_ = o.winTs_;
+        winIdx_ = o.winIdx_;
+        return *this;
+    }
+
+    [[gnu::always_inline]] bool empty() const { return winTs_ == std::numeric_limits<uint64_t>::max(); }
+    [[gnu::always_inline]] uint64_t topTs() const { return winTs_; }
+    [[gnu::always_inline]] uint32_t topIdx() const { return winIdx_; }
+    [[gnu::always_inline]] Stream& stream(uint32_t idx) { return streams_[idx]; }
+
+    // Replace the winner's head timestamp with `newTs` (UINT64_MAX when
+    // exhausted) and return the smallest head timestamp among all other streams.
+    [[gnu::always_inline]] uint64_t replay(uint64_t newTs) {
+        uint32_t idx = winIdx_;
+        uint64_t ts = newTs;
+        uint64_t runner = std::numeric_limits<uint64_t>::max();
+        Node* const nodes = tree_.get();
+        for (size_t p = (m_ + idx) >> 1; p > 0; p >>= 1) {
+            Node& n = nodes[p];
+            const bool nWins = n.ts < ts;
+            const uint64_t loserTs = nWins ? ts : n.ts;
+            const uint32_t loserIdx = nWins ? idx : n.idx;
+            ts = nWins ? n.ts : ts;
+            idx = nWins ? n.idx : idx;
+            n.ts = loserTs;
+            n.idx = loserIdx;
+            if (loserTs < runner)
+                runner = loserTs;
+        }
+        winTs_ = ts;
+        winIdx_ = idx;
+        return runner;
+    }
+
+private:
+    size_t k_ = 0;
+    size_t m_ = 0;
+    std::unique_ptr<Node[]> tree_;
+    std::unique_ptr<Stream[]> streams_;
+    uint64_t winTs_ = std::numeric_limits<uint64_t>::max();
+    uint32_t winIdx_ = 0;
+};
+
 }  // namespace
+
+// Loser-tree chunk loop (plain function, same anti-coroutine-frame rationale as
+// heapMergeChunk below). Emits timestamps to `*outTs` only when `outTs != nullptr`.
+template <class Item, class Output, class Init, class Fold, class Finish>
+[[gnu::noinline]] static bool loserTreeMergeChunk(const std::vector<PartialAggregationResult*>& partials,
+                                                  std::vector<uint64_t>* outTs, std::vector<Output>& outItems,
+                                                  Init& init, Fold& fold, Finish& finish, LoserTree& treeSlot,
+                                                  std::optional<Item>& currentSlot, uint64_t& lastTsSlot,
+                                                  size_t budget) {
+    LoserTree tree = std::move(treeSlot);
+    std::optional<Item> current = std::move(currentSlot);
+    uint64_t lastTs = lastTsSlot;
+    size_t consumed = 0;
+    constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
+
+    auto emitRun = [&] [[gnu::noinline]] (uint32_t pIdx, size_t runPos, uint64_t limit) {
+        const auto& s = tree.stream(pIdx);
+        const uint64_t* const tsData = s.data;
+        const size_t tsSize = s.size;
+        const auto& partial = *partials[pIdx];
+        while (consumed < budget && runPos < tsSize && tsData[runPos] < limit && tsData[runPos] != lastTs) {
+            outItems.push_back(finish(lastTs, *current));
+            lastTs = tsData[runPos];
+            if (outTs)
+                outTs->push_back(lastTs);
+            current.emplace(init(partial, runPos));
+            ++runPos;
+            ++consumed;
+        }
+        return runPos;
+    };
+
+    while (!tree.empty()) {
+        const uint64_t ts = tree.topTs();
+        const uint32_t pIdx = tree.topIdx();
+        auto& st = tree.stream(pIdx);
+        const size_t pos = st.pos;
+
+        if (current && lastTs == ts) {
+            fold(*current, *partials[pIdx], pos);
+        } else {
+            if (current)
+                outItems.push_back(finish(lastTs, *current));
+            lastTs = ts;
+            if (outTs)
+                outTs->push_back(ts);
+            current.emplace(init(*partials[pIdx], pos));
+        }
+
+        const size_t nextPos = pos + 1;
+        st.pos = nextPos;
+        ++consumed;
+        const uint64_t nextTs = (nextPos < st.size) ? st.data[nextPos] : kInf;
+        const uint64_t runnerUp = tree.replay(nextTs);
+        if (tree.topIdx() == pIdx && nextPos + 1 < st.size && st.data[nextPos + 1] < runnerUp) [[unlikely]] {
+            const size_t runPos = emitRun(pIdx, nextPos, runnerUp);
+            st.pos = runPos;
+            tree.replay((runPos < st.size) ? st.data[runPos] : kInf);
+        }
+
+        if (consumed >= budget)
+            break;
+    }
+
+    const bool done = tree.empty();
+    treeSlot = std::move(tree);
+    currentSlot = std::move(current);
+    lastTsSlot = lastTs;
+    return done;
+}
 
 // The point-by-point loop of nWayHeapMerge, for up to `budget` input points.
 // Returns true once every stream is exhausted.
@@ -229,11 +410,13 @@ private:
 // their definitions, the run path and the state fold are noinline.
 template <class Item, class Output, class Init, class Fold, class Finish>
 [[gnu::noinline]] static bool heapMergeChunk(const std::vector<PartialAggregationResult*>& partials,
-                                             std::vector<uint64_t>& outTs, std::vector<Output>& outItems, Init& init,
+                                             std::vector<uint64_t>* outTs, std::vector<Output>& outItems, Init& init,
                                              Fold& fold, Finish& finish, MergeHeap& heapSlot,
-                                             std::optional<Item>& currentSlot, size_t budget, bool replaceRoot) {
+                                             std::optional<Item>& currentSlot, uint64_t& lastTsSlot, size_t budget,
+                                             bool replaceRoot) {
     MergeHeap heap = std::move(heapSlot);
     std::optional<Item> current = std::move(currentSlot);
+    uint64_t lastTs = lastTsSlot;
     size_t consumed = 0;
 
     // Run fast path. A stream whose next timestamp is below every other
@@ -247,10 +430,11 @@ template <class Item, class Output, class Init, class Fold, class Finish>
     // left for the heap. Returns the position of the first point not emitted.
     auto emitRun = [&] [[gnu::noinline]] (size_t pIdx, size_t runPos, uint64_t limit) {
         const auto& stream = partials[pIdx]->sortedTimestamps;
-        while (consumed < budget && runPos < stream.size() && stream[runPos] < limit &&
-               stream[runPos] != outTs.back()) {
-            outItems.push_back(finish(outTs.back(), *current));
-            outTs.push_back(stream[runPos]);
+        while (consumed < budget && runPos < stream.size() && stream[runPos] < limit && stream[runPos] != lastTs) {
+            outItems.push_back(finish(lastTs, *current));
+            lastTs = stream[runPos];
+            if (outTs)
+                outTs->push_back(lastTs);
             current.emplace(init(*partials[pIdx], runPos));
             ++runPos;
             ++consumed;
@@ -263,12 +447,14 @@ template <class Item, class Output, class Init, class Fold, class Finish>
         if (!replaceRoot)
             heap.pop();
 
-        if (!outTs.empty() && outTs.back() == ts) {
+        if (current && lastTs == ts) {
             fold(*current, *partials[pIdx], pos);
         } else {
             if (current)
-                outItems.push_back(finish(outTs.back(), *current));
-            outTs.push_back(ts);
+                outItems.push_back(finish(lastTs, *current));
+            lastTs = ts;
+            if (outTs)
+                outTs->push_back(ts);
             current.emplace(init(*partials[pIdx], pos));
         }
 
@@ -312,6 +498,7 @@ template <class Item, class Output, class Init, class Fold, class Finish>
     const bool done = heap.empty();
     heapSlot = std::move(heap);
     currentSlot = std::move(current);
+    lastTsSlot = lastTs;
     return done;
 }
 
@@ -323,37 +510,54 @@ template <class Item, class Output, class Init, class Fold, class Finish>
 // timestamp and should mutate `item` to absorb the duplicate.
 // `finish(timestamp, item)` emits the final output when that timestamp ends.
 //
-// Pulls per-partial elements off a min-heap ordered by timestamp, yielding to
-// the reactor every `yieldChunk` input points.
+// Pulls per-partial elements off a min-heap (or branchless loser tree for K >= 4)
+// ordered by timestamp, yielding to the reactor every `yieldChunk` input points.
+// When `outTs` is nullptr, timestamps are not materialized into a separate vector
+// (used when `Output` already embeds the timestamp, e.g. AggregatedPoint).
 template <class Item, class Output, class Init, class Fold, class Finish>
 static seastar::future<> nWayHeapMerge(const std::vector<PartialAggregationResult*>& partials,
-                                       std::vector<uint64_t>& outTs, std::vector<Output>& outItems, Init init,
+                                       std::vector<uint64_t>* outTs, std::vector<Output>& outItems, Init init,
                                        Fold fold, Finish finish, size_t yieldChunk = kYieldChunkPoints,
                                        bool replaceRoot = true) {
     const size_t K = partials.size();
 
     size_t totalSize = 0;
-    for (const auto* p : partials)
+    bool hasMaxTs = false;
+    for (const auto* p : partials) {
         totalSize += p->sortedTimestamps.size();
-    outTs.reserve(totalSize);
-    outItems.reserve(totalSize);
-
-    MergeHeap heap(K);
-    for (size_t i = 0; i < K; ++i) {
-        if (!partials[i]->sortedTimestamps.empty()) {
-            heap.push({partials[i]->sortedTimestamps[0], i, 0});
+        if (!p->sortedTimestamps.empty() && p->sortedTimestamps.back() == std::numeric_limits<uint64_t>::max()) {
+            hasMaxTs = true;
         }
     }
+    if (outTs)
+        outTs->reserve(totalSize);
+    outItems.reserve(totalSize);
 
     // Only the current timestamp needs an accumulator. Finalize it as soon
-    // as the heap advances, rather than retaining a full state per output.
+    // as the merge advances, rather than retaining a full state per output.
     std::optional<Item> current;
-    while (!heapMergeChunk<Item, Output>(partials, outTs, outItems, init, fold, finish, heap, current, yieldChunk,
-                                         replaceRoot)) {
-        co_await seastar::coroutine::maybe_yield();
+    uint64_t lastTs = 0;
+
+    if (replaceRoot && K >= 4 && !hasMaxTs) {
+        LoserTree tree(partials);
+        while (!loserTreeMergeChunk<Item, Output>(partials, outTs, outItems, init, fold, finish, tree, current, lastTs,
+                                                  yieldChunk)) {
+            co_await seastar::coroutine::maybe_yield();
+        }
+    } else {
+        MergeHeap heap(K);
+        for (size_t i = 0; i < K; ++i) {
+            if (!partials[i]->sortedTimestamps.empty()) {
+                heap.push({partials[i]->sortedTimestamps[0], i, 0});
+            }
+        }
+        while (!heapMergeChunk<Item, Output>(partials, outTs, outItems, init, fold, finish, heap, current, lastTs,
+                                             yieldChunk, replaceRoot)) {
+            co_await seastar::coroutine::maybe_yield();
+        }
     }
     if (current)
-        outItems.push_back(finish(outTs.back(), *current));
+        outItems.push_back(finish(lastTs, *current));
 }
 
 // N-way heap merge for raw-value partials with mismatched timestamps.
@@ -410,7 +614,7 @@ static seastar::future<> nWayMergeRawValues(std::vector<PartialAggregationResult
             size_t count;
         };
         return nWayHeapMerge<RawAccumulator>(
-            partials, outTs, outVals,
+            partials, &outTs, outVals,
             [] [[gnu::always_inline]] (const PartialAggregationResult& p, size_t pos) {
                 const double v = p.sortedValues[pos];
                 return RawAccumulator{v, std::isnan(v) ? size_t{0} : size_t{1}};
@@ -438,7 +642,7 @@ static seastar::future<> nWayMergeRawValues(std::vector<PartialAggregationResult
             kYieldChunkPoints, replaceRoot);
     }
     return nWayHeapMerge<double>(
-        partials, outTs, outVals,
+        partials, &outTs, outVals,
         [&outCounts] [[gnu::always_inline]] (const PartialAggregationResult& p, size_t pos) {
             const double v = p.sortedValues[pos];
             // NaN as the first contribution: keep it as the slot value but
@@ -460,6 +664,60 @@ static seastar::future<> nWayMergeRawValues(std::vector<PartialAggregationResult
             outCounts.back()++;
         },
         [] [[gnu::always_inline]] (uint64_t, double value) { return value; }, kYieldChunkPoints, replaceRoot);
+}
+
+// Single-pass N-way merge emitting finalized AggregatedPoint directly into
+// `outPoints` without allocating transient mergedTs / mergedVals / mergedCounts
+// vectors or doing a second copy pass.
+static seastar::future<> nWayMergeRawPoints(std::vector<PartialAggregationResult*>& partials, AggregationMethod method,
+                                            std::vector<AggregatedPoint>& outPoints) {
+    struct RawAccumulator {
+        double value;
+        size_t count;
+    };
+    auto foldDuplicate = [method] [[gnu::always_inline]] (double existing, double incoming) -> double {
+        switch (method) {
+            case AggregationMethod::AVG:
+            case AggregationMethod::SUM:
+            case AggregationMethod::COUNT:
+                return existing + incoming;
+            case AggregationMethod::MIN:
+                return std::min(existing, incoming);
+            case AggregationMethod::MAX:
+                return std::max(existing, incoming);
+            default:
+                return existing;
+        }
+    };
+    const bool replaceRoot = method != AggregationMethod::FIRST && method != AggregationMethod::LATEST;
+    return nWayHeapMerge<RawAccumulator>(
+        partials, nullptr, outPoints,
+        [] [[gnu::always_inline]] (const PartialAggregationResult& p, size_t pos) {
+            const double v = p.sortedValues[pos];
+            return RawAccumulator{v, std::isnan(v) ? size_t{0} : size_t{1}};
+        },
+        [foldDuplicate, method] [[gnu::always_inline]] (RawAccumulator& item, const PartialAggregationResult& p,
+                                                        size_t pos) {
+            const double v = p.sortedValues[pos];
+            if (std::isnan(v)) [[unlikely]]
+                return;
+            if (item.count == 0) [[unlikely]]
+                item.value = v;
+            else if (method != AggregationMethod::COUNT)
+                item.value = foldDuplicate(item.value, v);
+            ++item.count;
+        },
+        [method] [[gnu::always_inline]] (uint64_t ts, const RawAccumulator& item) {
+            if (item.count == 0) [[unlikely]]
+                return AggregatedPoint{ts, std::numeric_limits<double>::quiet_NaN(), 0};
+            double v = item.value;
+            if (method == AggregationMethod::AVG && item.count > 1)
+                v /= item.count;
+            else if (method == AggregationMethod::COUNT)
+                v = static_cast<double>(item.count);
+            return AggregatedPoint{ts, v, item.count};
+        },
+        kYieldChunkPoints, replaceRoot);
 }
 
 // What a timestamp with exactly one raw contributor finalizes to: precisely
@@ -526,8 +784,9 @@ struct LazyStateItem {
 // advances, so neither raw nor merged inputs expand into a full state vector.
 // Keep the smaller state yield chunk for the more expensive folds.
 template <class Output>
-static seastar::future<> nWayMergeStates(std::vector<PartialAggregationResult*>& partials, std::vector<uint64_t>& outTs,
-                                         std::vector<Output>& outPoints, AggregationMethod method) {
+static seastar::future<> nWayMergeStates(std::vector<PartialAggregationResult*>& partials,
+                                         std::vector<uint64_t>* outTs, std::vector<Output>& outPoints,
+                                         AggregationMethod method) {
     const bool needsRaw = (method == AggregationMethod::MEDIAN || method == AggregationMethod::EXACT_MEDIAN);
     return nWayHeapMerge<LazyStateItem>(
         partials, outTs, outPoints,
@@ -1227,18 +1486,22 @@ seastar::future<std::vector<GroupedAggregationResult>> Aggregator::mergePartialA
                         if (aligned) {
                             co_await foldAlignedRawValues(groupPartials, method, mergedTs, mergedVals, mergedCounts,
                                                           compactOutput);
+                        } else if (!compactOutput) {
+                            co_await nWayMergeRawPoints(groupPartials, method, groupedResult.points);
                         } else {
                             co_await nWayMergeRawValues(groupPartials, method, mergedTs, mergedVals, mergedCounts,
                                                         compactOutput);
                         }
 
-                        if (!compactOutput)
+                        const bool emitAlignedToPoints = aligned && !compactOutput;
+                        if (emitAlignedToPoints)
                             groupedResult.points.reserve(mergedTs.size());
-                        // Compact heap output is already final. An aligned raw
-                        // fold has a constant contributor count, needed only
-                        // for AVG normalization or COUNT values.
+                        // Non-aligned !compactOutput already emitted directly into
+                        // groupedResult.points; compact heap output is already final.
+                        // An aligned raw fold has a constant contributor count,
+                        // needed only for AVG normalization or COUNT values.
                         const bool needsFinalization =
-                            !compactOutput ||
+                            emitAlignedToPoints ||
                             (aligned && (method == AggregationMethod::AVG || method == AggregationMethod::COUNT));
                         for (size_t i = 0; needsFinalization && i < mergedTs.size(); ++i) {
                             const size_t count = compactOutput ? groupPartials.size() : mergedCounts[i];
@@ -1276,7 +1539,7 @@ seastar::future<std::vector<GroupedAggregationResult>> Aggregator::mergePartialA
                     const bool needsRaw =
                         (method == AggregationMethod::MEDIAN || method == AggregationMethod::EXACT_MEDIAN);
                     if (compactOutput && groupPartials.size() > 1) {
-                        co_await nWayMergeStates(groupPartials, groupedResult.rawTimestamps, groupedResult.rawValues,
+                        co_await nWayMergeStates(groupPartials, &groupedResult.rawTimestamps, groupedResult.rawValues,
                                                  method);
                     } else if (compactOutput) {
                         auto* first = groupPartials[0];
@@ -1328,8 +1591,7 @@ seastar::future<std::vector<GroupedAggregationResult>> Aggregator::mergePartialA
                             }
                         }
                     } else {
-                        std::vector<uint64_t> mergedTs;
-                        co_await nWayMergeStates(groupPartials, mergedTs, groupedResult.points, method);
+                        co_await nWayMergeStates(groupPartials, nullptr, groupedResult.points, method);
                     }
                 }
             }

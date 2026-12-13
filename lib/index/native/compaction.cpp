@@ -9,6 +9,7 @@
 #include <format>
 #include <memory>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/preempt.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/util/log.hh>
@@ -27,7 +28,8 @@ public:
 
     seastar::future<> seek(std::string_view target) override { co_await iter_->seek(target); }
     seastar::future<> seekToFirst() override { co_await iter_->seekToFirst(); }
-    seastar::future<> next() override { co_await iter_->next(); }
+    seastar::future<> next() override { return iter_->next(); }
+    bool tryNext() override { return iter_->tryNext(); }
 
     bool valid() const override { return iter_->valid(); }
     std::string_view key() const override { return iter_->key(); }
@@ -50,56 +52,159 @@ std::string CompactionEngine::sstFilename(uint64_t fileNumber) {
 }
 
 std::optional<CompactionEngine::CompactionJob> CompactionEngine::pickCompaction() {
+    // The level furthest past its threshold, the lower one first when equal.
+    // Always taking L0 first starved the rest: while flushes kept it busy L1
+    // grew without limit, to be merged in the end by one enormous job.
+    const auto urgency = [](size_t files, uint32_t threshold) {
+        return static_cast<double>(files) / std::max<uint32_t>(threshold, 1);
+    };
     auto l0Files = manifest_.filesAtLevel(0);
-    if (l0Files.size() >= config_.level0Threshold) {
-        return CompactionJob{0, std::move(l0Files)};
-    }
-
-    // Tiered policy for L1/L2: merge the entire level into one file at the
-    // next level once it accumulates levelThreshold files. Without this the
-    // SSTable count grows forever and every kvGet/kvPrefixScan walks all files.
     auto l1Files = manifest_.filesAtLevel(1);
-    if (l1Files.size() >= config_.levelThreshold) {
-        return CompactionJob{1, std::move(l1Files)};
-    }
+    const double l0 = urgency(l0Files.size(), config_.level0Threshold);
+    const double l1 = urgency(l1Files.size(), config_.levelThreshold);
+    const double l2 = urgency(deepestInL2().depth, config_.levelThreshold);
 
-    auto l2Files = manifest_.filesAtLevel(2);
-    if (l2Files.size() >= config_.levelThreshold) {
-        // Fold existing L3 output into the job so L3 stays a single file.
-        // When no L0/L1 files exist at this moment, the input set is every
-        // live file — doCompaction detects that (isFullCompaction) and can
-        // finally drop aged tombstones organically.
-        auto l3Files = manifest_.filesAtLevel(3);
-        for (auto& f : l3Files) {
-            l2Files.push_back(std::move(f));
-        }
-        return CompactionJob{2, std::move(l2Files)};
+    // Files leave a level oldest first, so nothing left behind is older than
+    // what moved below it, and no more at a time than twice (L0) or once (L1)
+    // the threshold: a backlog is worked off in jobs of the usual size.
+    const auto oldest = [](std::vector<SSTableMetadata> files, size_t most) {
+        std::sort(files.begin(), files.end(),
+                  [](const SSTableMetadata& a, const SSTableMetadata& b) { return a.fileNumber < b.fileNumber; });
+        files.resize(std::min(files.size(), most));
+        return files;
+    };
+    if (l0 >= 1 && l0 >= l1 && l0 >= l2) {
+        return CompactionJob{0, 1, oldest(std::move(l0Files), 2 * static_cast<size_t>(config_.level0Threshold))};
     }
-
+    if (l1 >= 1 && l1 >= l2) {
+        return CompactionJob{1, 2, oldest(std::move(l1Files), config_.levelThreshold)};
+    }
+    if (l2 >= 1) {
+        return pickIntoLastLevel();
+    }
     return std::nullopt;
+}
+
+CompactionEngine::Deepest CompactionEngine::deepestInL2() const {
+    const auto files = manifest_.filesAtLevel(2);
+    Deepest out;
+    // The deepest point is the first key of some file.
+    for (const auto& at : files) {
+        size_t here = 0;
+        for (const auto& file : files) {
+            here += file.minKey <= at.minKey && at.minKey <= file.maxKey;
+        }
+        if (here > out.depth) {
+            out.depth = here;
+            out.point = at.minKey;
+        }
+    }
+    return out;
+}
+
+// L2 is a stack of sorted runs, each cut into files where it has enough of L3
+// beneath it (see doCompaction), so the files of successive runs line up in
+// columns. When some key is covered by levelThreshold files, that column goes
+// down into the part of L3 it covers. A small store has one column, and the
+// job is everything.
+std::optional<CompactionEngine::CompactionJob> CompactionEngine::pickIntoLastLevel() {
+    auto files = manifest_.filesAtLevel(2);
+    std::sort(files.begin(), files.end(),
+              [](const SSTableMetadata& a, const SSTableMetadata& b) { return a.fileNumber < b.fileNumber; });
+    const size_t n = files.size();
+    const std::string point = deepestInL2().point;
+    const auto covers = [&](size_t i, const std::string& key) {
+        return files[i].minKey <= key && key <= files[i].maxKey;
+    };
+
+    // A file may only go down together with every older L2 file it overlaps:
+    // left behind, that one would sit above newer versions of its keys.
+    const auto withOlder = [&](std::vector<char> chosen, size_t i) {
+        std::vector<size_t> todo{i};
+        while (!todo.empty()) {
+            const size_t at = todo.back();
+            todo.pop_back();
+            if (chosen[at]) {
+                continue;
+            }
+            chosen[at] = 1;
+            for (size_t k = 0; k < at; ++k) {
+                if (!chosen[k] && files[k].minKey <= files[at].maxKey && files[at].minKey <= files[k].maxKey) {
+                    todo.push_back(k);
+                }
+            }
+        }
+        return chosen;
+    };
+    // What a choice costs: its files, and every L3 file between their smallest
+    // and largest key — not only those that share a range with one of them,
+    // because the outputs may span the gaps and L3 must stay free of overlaps.
+    const auto lastLevel = manifest_.filesAtLevel(kLastLevel);
+    const auto job = [&](const std::vector<char>& chosen) {
+        CompactionJob out{2, kLastLevel, {}};
+        const std::string* low = nullptr;
+        const std::string* high = nullptr;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (chosen[i]) {
+                low = !low || files[i].minKey < *low ? &files[i].minKey : low;
+                high = !high || files[i].maxKey > *high ? &files[i].maxKey : high;
+                bytes += files[i].fileSize;
+                out.inputFiles.push_back(files[i]);
+            }
+        }
+        for (const auto& below : lastLevel) {
+            if (low && below.maxKey >= *low && below.minKey <= *high) {
+                bytes += below.fileSize;
+                out.inputFiles.push_back(below);
+            }
+        }
+        return std::pair(std::move(out), bytes);
+    };
+
+    // The column from its oldest file up, as much of it as the budget allows
+    // and at least one file.
+    std::vector<char> chosen(n, 0);
+    std::optional<CompactionJob> best;
+    for (size_t i = 0; i < n; ++i) {
+        if (chosen[i] || !covers(i, point)) {
+            continue;
+        }
+        auto more = withOlder(chosen, i);
+        auto [candidate, bytes] = job(more);
+        if (best && bytes > config_.maxJobBytes) {
+            break;
+        }
+        chosen = std::move(more);
+        best = std::move(candidate);
+    }
+    return best;
+}
+
+seastar::future<bool> CompactionEngine::compactOnce() {
+    auto job = pickCompaction();
+    if (!job) {
+        co_return false;
+    }
+    co_await doCompaction(std::move(*job));
+    co_return true;
 }
 
 seastar::future<> CompactionEngine::maybeCompact() {
     // Loop until no compaction is picked: a flush can cascade L0→L1, which
     // pushes L1 over its threshold and triggers L1→L2, and so on. Rate
     // limiting applies inside doCompaction for each job.
-    while (true) {
-        auto job = pickCompaction();
-        if (!job) {
-            break;
-        }
-        co_await doCompaction(std::move(*job));
-    }
+    while (co_await compactOnce()) {}
 }
 
 seastar::future<> CompactionEngine::compactAll() {
-    // Merge all files into a single L1 file
+    // Merge everything into the last level.
     auto allFiles = manifest_.files();
     if (allFiles.size() <= 1)
         co_return;
 
     CompactionJob job;
-    job.inputLevel = 0;
+    job.outputLevel = kLastLevel;
     job.inputFiles = std::move(allFiles);
     co_await doCompaction(std::move(job));
 }
@@ -108,17 +213,22 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
     if (job.inputFiles.empty())
         co_return;
 
-    int outputLevel = job.inputLevel + 1;
+    const int outputLevel = job.outputLevel;
+    uint64_t jobBytes = 0;
+    for (const auto& f : job.inputFiles) {
+        jobBytes += f.fileSize;
+    }
+    ++stats_.jobs;
+    stats_.inputBytes += jobBytes;
+    stats_.largestJobBytes = std::max(stats_.largestJobBytes, jobBytes);
 
-    // Sort inputs by file number (ascending = oldest first). File numbers are
-    // allocated monotonically, so a higher number always contains newer
-    // versions of a key — this holds even for mixed-level jobs (L2 + L3).
+    // Oldest first.
     std::sort(job.inputFiles.begin(), job.inputFiles.end(),
-              [](const SSTableMetadata& a, const SSTableMetadata& b) { return a.fileNumber < b.fileNumber; });
+              [](const SSTableMetadata& a, const SSTableMetadata& b) { return newerFile(b, a); });
 
     // Open all input SSTables and create iterator sources.
     // Lower priority = newer = wins. Assign decreasing priority so the LAST file
-    // (newest, highest file number) gets priority 0 and wins duplicate key resolution.
+    // (the newest) gets priority 0 and wins duplicate key resolution.
     // Readers are owned here (not by the sources) so they can be close()d after
     // the merge — previously they were never closed, leaking one fd per input
     // file per compaction.
@@ -128,7 +238,8 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
     try {
         int priority = static_cast<int>(job.inputFiles.size()) - 1;
         for (const auto& fileMeta : job.inputFiles) {
-            auto reader = co_await SSTableReader::open(sstFilename(fileMeta.fileNumber));
+            auto reader =
+                co_await SSTableReader::open(sstFilename(fileMeta.fileNumber), nullptr, config_.blockReadSemaphore);
             auto iter = reader->newIterator();
             sources.push_back(std::make_unique<SSTableIteratorSource>(std::move(iter), priority--));
             inputReaders.push_back(std::move(reader));
@@ -165,13 +276,14 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
         co_return;
     }
 
-    // Write merged output to a new SSTable.
-    // Use higher zstd compression level for compacted output (L1+) — better ratio, acceptable speed.
-    uint64_t outputFileNum = manifest_.nextFileNumber();
-    auto outputPath = sstFilename(outputFileNum);
-    int compressionLevel = (outputLevel >= 1) ? 3 : 1;
-    auto writer =
-        co_await SSTableWriter::create(outputPath, config_.blockSize, config_.bloomBitsPerKey, compressionLevel);
+    // Write the merged output to new SSTables, a new one each time the current
+    // one is full. Use higher zstd compression level for compacted output
+    // (L1+) — better ratio, acceptable speed.
+    const int compressionLevel = (outputLevel >= 1) ? 3 : 1;
+    std::vector<SSTableMetadata> outputs;  // finished
+    std::vector<std::string> outputPaths;  // begun
+    uint64_t outputFileNum = 0;
+    std::optional<SSTableWriter> writer;
 
     // Tombstone GC: determine if tombstones from these input files can be dropped.
     // A tombstone is ONLY safe to drop when:
@@ -182,8 +294,10 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
     // allows deleted data in L1+ files to "resurrect."
     bool canDropTombstones = false;
     size_t tombstonesDropped = 0;
-    const bool isFullCompaction = (job.inputFiles.size() == manifest_.files().size());
-    if (isFullCompaction && config_.tombstoneGracePeriodMs > 0) {
+    // A job into the last level satisfies (1) by itself: it takes every L3 file
+    // in its key range, and files it leaves above L3 are newer.
+    const bool nothingOlderLeft = outputLevel == kLastLevel || job.inputFiles.size() == manifest_.files().size();
+    if (nothingOlderLeft && config_.tombstoneGracePeriodMs > 0) {
         auto nowNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
                 .count());
@@ -203,6 +317,27 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
     auto rateStart = std::chrono::steady_clock::now();
     const size_t rateLimitBytesPerSec = static_cast<size_t>(config_.rateLimitMBps) * 1024 * 1024;
 
+    // A file written to L2 is also cut once half a job's worth of L3 lies
+    // beneath it, however little it holds itself: taking it down later means
+    // rewriting all of that.
+    std::vector<SSTableMetadata> beneath;
+    if (outputLevel == kLastLevel - 1) {
+        beneath = manifest_.filesAtLevel(kLastLevel);
+        std::sort(beneath.begin(), beneath.end(),
+                  [](const SSTableMetadata& a, const SSTableMetadata& b) { return a.minKey < b.minKey; });
+    }
+    size_t nextBeneath = 0;
+    uint64_t beneathBytes = 0;  // of L3 passed since the current output began
+
+    const auto finishOutput = [&]() -> seastar::future<> {
+        co_await writer->flushPending();
+        auto meta = co_await writer->finish();
+        meta.fileNumber = outputFileNum;
+        meta.level = outputLevel;
+        outputs.push_back(std::move(meta));
+        writer.reset();
+    };
+
     // Wrap the merge/write/manifest section so we can clean up the partial
     // output file if any step fails (no co_await in catch blocks in C++20).
     std::exception_ptr compactionError;
@@ -211,14 +346,32 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
             auto mergedVal = merger.value();
             if (canDropTombstones && mergedVal.size() == 1 && mergedVal[0] == '\0') {
                 ++tombstonesDropped;
-                co_await merger.next();
+                if (seastar::need_preempt() || !merger.tryNext()) {
+                    co_await merger.next();
+                }
                 continue;
             }
 
+            while (nextBeneath < beneath.size() && std::string_view(beneath[nextBeneath].maxKey) < merger.key()) {
+                beneathBytes += beneath[nextBeneath++].fileSize;
+            }
+            if (writer && (writer->dataBytes() >= config_.maxFileBytes || beneathBytes >= config_.maxJobBytes / 2)) {
+                co_await finishOutput();
+            }
+            if (!writer) {
+                beneathBytes = 0;
+            }
+            if (!writer) {
+                outputFileNum = manifest_.nextFileNumber();
+                outputPaths.push_back(sstFilename(outputFileNum));
+                writer.emplace(co_await SSTableWriter::create(outputPaths.back(), config_.blockSize,
+                                                              config_.bloomBitsPerKey, compressionLevel));
+            }
             bytesWritten += merger.key().size() + merger.value().size();
-            writer.add(merger.key(), merger.value());
-            if (++addCount % 1024 == 0) {
-                co_await writer.flushPending();
+            writer->add(merger.key(), merger.value());
+            ++addCount;
+            if (writer->flushAdvised()) {
+                co_await writer->flushPending();
 
                 if (rateLimitBytesPerSec > 0) {
                     auto elapsed = std::chrono::steady_clock::now() - rateStart;
@@ -237,19 +390,24 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
                     }
                 }
             }
-            co_await merger.next();
+            if (seastar::need_preempt() || !merger.tryNext()) {
+                co_await merger.next();
+            }
         }
-        co_await writer.flushPending();
+        if (writer) {
+            co_await finishOutput();
+        }
 
-        auto outputMeta = co_await writer.finish();
-        outputMeta.fileNumber = outputFileNum;
-        outputMeta.level = outputLevel;
-
+        // Oldest first, as the inputs are sorted: should a crash tear the
+        // manifest write between records, the inputs still listed are then
+        // the newest ones, and a key found in one of them is at its newest
+        // version. (Removed newest first, an older input would be left above
+        // the output, and hide it.) Outputs are listed before any removal.
         std::vector<uint64_t> toRemove;
         for (const auto& f : job.inputFiles) {
             toRemove.push_back(f.fileNumber);
         }
-        co_await manifest_.atomicReplaceFiles(outputMeta, toRemove);
+        co_await manifest_.atomicReplaceFiles(outputs, toRemove);
 
         for (const auto& f : job.inputFiles) {
             auto path = sstFilename(f.fileNumber);
@@ -258,9 +416,11 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
             }
         }
 
-        compaction_log.info("Compaction L{} -> L{}: merged {} files, {} keys written, {} tombstones dropped, {} bytes",
-                            job.inputLevel, outputLevel, job.inputFiles.size(), addCount, tombstonesDropped,
-                            bytesWritten);
+        compaction_log.info(
+            "Compaction L{} -> L{}: merged {} files ({} bytes) into {}, {} keys written, {} tombstones dropped, {} "
+            "bytes",
+            job.inputLevel, outputLevel, job.inputFiles.size(), jobBytes, outputs.size(), addCount, tombstonesDropped,
+            bytesWritten);
     } catch (...) {
         compactionError = std::current_exception();
     }
@@ -273,8 +433,10 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
 
     // Clean up partial output file on failure
     if (compactionError) {
-        if (co_await seastar::file_exists(outputPath)) {
-            co_await seastar::remove_file(outputPath);
+        for (const auto& path : outputPaths) {
+            if (co_await seastar::file_exists(path)) {
+                co_await seastar::remove_file(path);
+            }
         }
         std::rethrow_exception(compactionError);
     }

@@ -202,30 +202,54 @@ ParsedQueryRequest parseQueryRequest(const void* data, size_t size) {
     return result;
 }
 
-// Encode one series into the protobuf response — shared by the synchronous
-// formatQueryResponse and the yielding formatQueryResponseYielding so their
-// wire format cannot drift.  Returns the series' point count (for the caller's
-// yield accounting).
-static size_t appendSeriesToPb(::timestar_pb::QueryResponse& resp, SeriesResultData& sr) {
-    size_t points = 0;
-    auto* pbSeries = resp.add_series();
-    pbSeries->set_measurement(sr.measurement);
+// Thread-local reusable encode buffers for appendSeriesToPb().
+// Seastar is single-threaded per shard and appendSeriesToPb() is strictly
+// synchronous (no co_await inside), so reusing these eliminates per-series
+// 4KB-aligned AlignedBuffer / CompressedBuffer / zigzag vector allocations.
+static thread_local AlignedBuffer tlProtoEncodeBuf;
+static thread_local std::vector<uint64_t> tlProtoZzBuf;
 
-    auto* pbTags = pbSeries->mutable_tags();
+// Append a uint64 varint (protobuf LEB128) to `out`.
+static inline void appendProtoVarint(std::string& out, uint64_t value) {
+    char buf[10];
+    size_t n = 0;
+    while (value >= 0x80) {
+        buf[n++] = static_cast<char>((value & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    buf[n++] = static_cast<char>(value);
+    out.append(buf, n);
+}
+
+// Encode one series into a reusable SeriesResult and stream its length-delimited
+// protobuf field (QueryResponse.series, field #2) straight into `out`.
+// Streaming per series eliminates holding all compressed series payloads in a
+// multi-megabyte QueryResponse tree before SerializeToString (halving peak RAM,
+// avoiding the end-of-response copy/destroy reactor stall, and reusing buffers).
+// Returns the series' point count (for the caller's yield accounting).
+static size_t appendSeriesWireToOut(std::string& out, ::timestar_pb::SeriesResult& pbSeries, SeriesResultData& sr) {
+    static_assert(::timestar_pb::QueryResponse::kSeriesFieldNumber == 2,
+                  "QueryResponse.series field number changed; update wire tag");
+    pbSeries.Clear();
+    size_t points = 0;
+    pbSeries.set_measurement(sr.measurement);
+
+    auto* pbTags = pbSeries.mutable_tags();
     for (const auto& [k, v] : sr.tags) {
         (*pbTags)[k] = v;
     }
 
-    auto* pbFields = pbSeries->mutable_fields();
+    auto* pbFields = pbSeries.mutable_fields();
     for (auto& [fieldName, fieldData] : sr.fields) {
         auto& [timestamps, values] = fieldData;
-        ::timestar_pb::FieldData fd;
+        auto& fd = (*pbFields)[fieldName];
         points += timestamps.size();
 
         // Compress timestamps with FFOR
         if (!timestamps.empty()) {
-            auto tsEncoded = IntegerEncoder::encode(std::span<const uint64_t>(timestamps));
-            fd.set_compressed_timestamps(tsEncoded.data.data(), tsEncoded.size());
+            tlProtoEncodeBuf.clear();
+            IntegerEncoder::encodeInto(std::span<const uint64_t>(timestamps), tlProtoEncodeBuf);
+            fd.set_compressed_timestamps(tlProtoEncodeBuf.data.data(), tlProtoEncodeBuf.size());
         }
 
         // Compress values with type-appropriate codec
@@ -234,53 +258,84 @@ static size_t appendSeriesToPb(::timestar_pb::QueryResponse& resp, SeriesResultD
                 using T = std::decay_t<decltype(vec)>;
                 if constexpr (std::is_same_v<T, std::vector<double>>) {
                     if (!vec.empty()) {
-                        auto encoded = FloatEncoder::encode(std::span<const double>(vec));
-                        fd.mutable_double_values()->set_compressed_alp(encoded.data.data(), encoded.dataByteSize());
+                        tlProtoEncodeBuf.clear();
+                        FloatEncoder::encodeInto(std::span<const double>(vec), tlProtoEncodeBuf);
+                        // Zero-pad to 8-byte word boundary to match CompressedBuffer::dataByteSize().
+                        const size_t rem = tlProtoEncodeBuf.size() & 7;
+                        if (rem != 0) {
+                            static constexpr char kZero[7] = {};
+                            tlProtoEncodeBuf.write_bytes(kZero, 8 - rem);
+                        }
+                        fd.mutable_double_values()->set_compressed_alp(tlProtoEncodeBuf.data.data(),
+                                                                       tlProtoEncodeBuf.size());
                     }
                 } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
                     if (!vec.empty()) {
-                        auto encoded = BoolEncoderRLE::encode(vec);
-                        fd.mutable_bool_values()->set_compressed_rle(encoded.data.data(), encoded.size());
+                        tlProtoEncodeBuf.clear();
+                        BoolEncoderRLE::encodeInto(vec, tlProtoEncodeBuf);
+                        fd.mutable_bool_values()->set_compressed_rle(tlProtoEncodeBuf.data.data(),
+                                                                     tlProtoEncodeBuf.size());
                     }
                 } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
                     if (!vec.empty()) {
-                        auto encoded = StringEncoder::encode(std::span<const std::string>(vec));
-                        fd.mutable_string_values()->set_compressed_zstd(encoded.data.data(), encoded.size());
-                        fd.mutable_string_values()->set_count(static_cast<uint32_t>(vec.size()));
+                        tlProtoEncodeBuf.clear();
+                        StringEncoder::encodeInto(std::span<const std::string>(vec), tlProtoEncodeBuf);
+                        auto* sv = fd.mutable_string_values();
+                        sv->set_compressed_zstd(tlProtoEncodeBuf.data.data(), tlProtoEncodeBuf.size());
+                        sv->set_count(static_cast<uint32_t>(vec.size()));
                     }
                 } else if constexpr (std::is_same_v<T, std::vector<int64_t>>) {
                     if (!vec.empty()) {
                         // ZigZag encode then FFOR
-                        std::vector<uint64_t> zz(vec.size());
-                        for (size_t i = 0; i < vec.size(); ++i) {
-                            zz[i] = (static_cast<uint64_t>(vec[i]) << 1) ^ static_cast<uint64_t>(vec[i] >> 63);
+                        tlProtoZzBuf.resize(vec.size());
+                        uint64_t* zz = tlProtoZzBuf.data();
+                        const int64_t* src = vec.data();
+                        const size_t n = vec.size();
+                        for (size_t i = 0; i < n; ++i) {
+                            zz[i] = (static_cast<uint64_t>(src[i]) << 1) ^ static_cast<uint64_t>(src[i] >> 63);
                         }
-                        auto encoded = IntegerEncoder::encode(std::span<const uint64_t>(zz));
-                        fd.mutable_int64_values()->set_compressed_ffor(encoded.data.data(), encoded.size());
+                        tlProtoEncodeBuf.clear();
+                        IntegerEncoder::encodeInto(std::span<const uint64_t>(zz, n), tlProtoEncodeBuf);
+                        fd.mutable_int64_values()->set_compressed_ffor(tlProtoEncodeBuf.data.data(),
+                                                                       tlProtoEncodeBuf.size());
                     }
                 }
             },
             values);
-
-        (*pbFields)[fieldName] = std::move(fd);
     }
+
+    // Wire tag for QueryResponse.series: (field 2 << 3) | wire_type 2 (length-delimited) = 0x12.
+    const size_t msgSize = pbSeries.ByteSizeLong();
+    out.push_back(static_cast<char>((::timestar_pb::QueryResponse::kSeriesFieldNumber << 3) | 2));
+    appendProtoVarint(out, msgSize);
+    const size_t pos = out.size();
+    out.resize(pos + msgSize);
+    pbSeries.SerializeWithCachedSizesToArray(reinterpret_cast<uint8_t*>(out.data() + pos));
 
     return points;
 }
 
-// Shared header/footer halves of the QueryResponse encode (see appendSeriesToPb).
-static void initPbQueryResponse(::timestar_pb::QueryResponse& resp, const QueryResponseData& response) {
+// Shared header/footer halves of the QueryResponse encode (see appendSeriesWireToOut).
+static void writePbQueryHeader(std::string& out, const QueryResponseData& response) {
+    ::timestar_pb::QueryResponse header;
     if (response.success) {
-        resp.set_status("success");
+        header.set_status("success");
     } else {
-        resp.set_status("error");
-        resp.set_error_code(response.errorCode);
-        resp.set_error_message(response.errorMessage);
+        header.set_status("error");
+        header.set_error_code(response.errorCode);
+        header.set_error_message(response.errorMessage);
     }
+    // Pre-size output buffer to avoid repeated multi-MB reallocations during streaming.
+    const size_t estBytes =
+        std::min<size_t>(static_cast<size_t>(response.statistics.pointCount) * 8 + response.series.size() * 128 + 256,
+                         64ULL * 1024 * 1024);
+    out.reserve(estBytes);
+    header.SerializeToString(&out);
 }
 
-static std::string finalizePbQueryResponse(::timestar_pb::QueryResponse& resp, const QueryResponseData& response) {
-    auto* stats = resp.mutable_statistics();
+static void appendPbQueryFooter(std::string& out, const QueryResponseData& response) {
+    ::timestar_pb::QueryResponse footer;
+    auto* stats = footer.mutable_statistics();
     stats->set_series_count(response.statistics.seriesCount);
     stats->set_point_count(response.statistics.pointCount);
     stats->set_execution_time_ms(response.statistics.executionTimeMs);
@@ -292,44 +347,40 @@ static std::string finalizePbQueryResponse(::timestar_pb::QueryResponse& resp, c
     if (!response.statistics.truncationReason.empty()) {
         stats->set_truncation_reason(response.statistics.truncationReason);
     }
-
-    std::string out;
-    resp.SerializeToString(&out);
-    return out;
+    footer.AppendToString(&out);
 }
 
 std::string formatQueryResponse(QueryResponseData& response) {
-    ::timestar_pb::QueryResponse resp;
-    initPbQueryResponse(resp, response);
+    std::string out;
+    writePbQueryHeader(out, response);
+    ::timestar_pb::SeriesResult pbSeries;
     for (auto& sr : response.series) {
-        appendSeriesToPb(resp, sr);
+        appendSeriesWireToOut(out, pbSeries, sr);
     }
-    return finalizePbQueryResponse(resp, response);
+    appendPbQueryFooter(out, response);
+    return out;
 }
 
 seastar::future<std::string> formatQueryResponseYielding(QueryResponseData& response) {
-    ::timestar_pb::QueryResponse resp;
-    initPbQueryResponse(resp, response);
+    std::string out;
+    writePbQueryHeader(out, response);
+    ::timestar_pb::SeriesResult pbSeries;
 
-    // Yield between series once ~this many points have been compressed.  The
-    // per-series ALP/FFOR encode is the expensive part of the response build;
-    // without this a multi-million-point protobuf response encodes as a single
-    // reactor task (observed as 30-50ms+ stalls in the Jul 2026 incident).
-    // appendSeriesToPb is atomic per series (ALP/FFOR are single-shot encodes),
-    // so one series' encode (~5-15ms at 3.5M points) is the residual floor;
-    // chunking below a series would require a wire-format change.
+    // Yield between series once ~this many points have been compressed and
+    // streamed into `out`.  Per-series ALP/FFOR encode + wire append is atomic
+    // per series; streaming directly into `out` eliminates the end-of-response
+    // 20+ MB SerializeToString and QueryResponse destruction stall.
     size_t pointsSinceYield = 0;
     for (auto& sr : response.series) {
-        pointsSinceYield += appendSeriesToPb(resp, sr);
+        pointsSinceYield += appendSeriesWireToOut(out, pbSeries, sr);
         if (pointsSinceYield >= ::timestar::kYieldChunkPoints) {
             pointsSinceYield = 0;
             co_await seastar::coroutine::maybe_yield();
         }
     }
 
-    // The final SerializeToString is one pass but is dominated by memcpy of
-    // the already-compressed field payloads — cheap relative to the encode.
-    co_return finalizePbQueryResponse(resp, response);
+    appendPbQueryFooter(out, response);
+    co_return out;
 }
 
 std::string formatQueryError(const std::string& code, const std::string& message) {

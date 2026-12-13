@@ -3,9 +3,11 @@
 #include "sstable.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <seastar/core/file.hh>
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,7 +51,11 @@ public:
 
     // Atomic add+remove: writes both records in a single append+fsync.
     // Prevents crash-window where both old and new data exist in the manifest.
-    seastar::future<> atomicReplaceFiles(const SSTableMetadata& newFile, const std::vector<uint64_t>& removeFileNums);
+    seastar::future<> atomicReplaceFiles(const SSTableMetadata& newFile, const std::vector<uint64_t>& removeFileNums) {
+        return atomicReplaceFiles(std::vector<SSTableMetadata>{newFile}, removeFileNums);
+    }
+    // The same for a compaction that wrote several files.
+    seastar::future<> atomicReplaceFiles(std::vector<SSTableMetadata> newFiles, std::vector<uint64_t> removeFileNums);
 
     // Write a full snapshot (compacts the manifest file)
     seastar::future<> writeSnapshot();
@@ -92,6 +98,10 @@ private:
     std::string directory_;
     std::string manifestPath_;
     uint64_t nextFileNumber_ = 1;
+    // One change at a time, on disk and in memory alike: a flush and a
+    // compaction may want to record theirs at the same moment. Heap-held so
+    // that Manifest stays movable.
+    std::unique_ptr<seastar::semaphore> changes_ = std::make_unique<seastar::semaphore>(1);
     std::vector<SSTableMetadata> files_;
 
     // DMA file handle kept open for append writes

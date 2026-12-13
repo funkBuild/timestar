@@ -130,7 +130,7 @@ void ALPRD::encodeBlock(const double* values, size_t count, uint8_t right_bit_co
     constexpr size_t kHashSlots = 256;  // power of two
     constexpr size_t kMaxDistinct = 128;
     uint64_t h_key[kHashSlots];
-    uint32_t h_cnt[kHashSlots];  // 0 = empty slot
+    uint16_t h_cnt[kHashSlots];  // 0 = empty slot (count <= ALP_VECTOR_SIZE = 1024 fits in uint16_t)
     uint8_t used_slots[kMaxDistinct];
     size_t distinct = 0;
     bool small_table_ok = true;
@@ -272,15 +272,24 @@ void ALPRD::encodeBlock(const double* values, size_t count, uint8_t right_bit_co
             }
         }
 
-        for (size_t i = 0; i < count; ++i) {
-            const uint8_t m = remap[slot_of[i]];
-            if (m != 0xFF) {
-                result.left_indices[i] = m;
-            } else {
-                // Exception: store full raw value, use index 0 as placeholder
-                result.left_indices[i] = 0;
-                result.exception_positions.push_back(static_cast<uint16_t>(i));
-                result.exception_values.push_back(std::bit_cast<uint64_t>(values[i]));
+        uint8_t* const left_out = result.left_indices.data();
+        if (distinct <= dict_size) {
+            // Every distinct left part fits in the dictionary — zero exceptions,
+            // pure branchless table remap.
+            for (size_t i = 0; i < count; ++i) {
+                left_out[i] = remap[slot_of[i]];
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t m = remap[slot_of[i]];
+                if (m != 0xFF) {
+                    left_out[i] = m;
+                } else {
+                    // Exception: store full raw value, use index 0 as placeholder
+                    left_out[i] = 0;
+                    result.exception_positions.push_back(static_cast<uint16_t>(i));
+                    result.exception_values.push_back(std::bit_cast<uint64_t>(values[i]));
+                }
             }
         }
     } else {

@@ -73,29 +73,70 @@ seastar::future<> MergeIterator::seek(std::string_view target) {
     co_await findNext();
 }
 
+void MergeIterator::refreshTop() {
+    auto& top = sources_[heap_[0].sourceIndex];
+    if (top->valid()) {
+        heap_[0].key = top->key();  // refresh cached key after advance
+    } else {
+        heap_[0] = heap_.back();
+        heap_.pop_back();
+        if (heap_.empty()) {
+            return;
+        }
+    }
+    siftDown(0);
+}
+
+void MergeIterator::selectTop() {
+    auto& winner = sources_[heap_[0].sourceIndex];
+    currentKey_.assign(heap_[0].key.data(), heap_[0].key.size());
+    // The caller reads value() only after this coroutine's awaiters have been
+    // resumed, and when the search suspended on the way other fibers run in
+    // between. A view of a memtable value would then outlive a concurrent
+    // overwrite of that key.
+    if (winner->valueMayChange()) {
+        ownedValue_.assign(winner->value());
+        currentValue_ = ownedValue_;
+    } else {
+        currentValue_ = winner->value();
+    }
+    valid_ = true;
+}
+
+bool MergeIterator::tryNext() {
+    if (!valid_) {
+        return true;
+    }
+    // Interrupted at any point, next() carries on: the sources already
+    // advanced are past currentKey_, the rest are still at it.
+    while (!heap_.empty() && heap_[0].key == currentKey_) {
+        if (!sources_[heap_[0].sourceIndex]->tryNext()) {
+            return false;
+        }
+        refreshTop();
+    }
+    if (heap_.empty()) {
+        valid_ = false;
+        return true;
+    }
+    // A tombstone is left for findNext(), untouched: it hides the same key in
+    // older sources, and a skip abandoned half-way would bring that key back.
+    if (sources_[heap_[0].sourceIndex]->isTombstone()) {
+        return false;
+    }
+    selectTop();
+    return true;
+}
+
 seastar::future<> MergeIterator::next() {
     if (!valid_)
         co_return;
 
     // Advance all sources that are positioned at the current key
     // (skip duplicates from lower-priority sources)
-    while (!heap_.empty()) {
-        if (heap_[0].key != currentKey_)
-            break;
-        auto& top = sources_[heap_[0].sourceIndex];
-
-        // Advance this source
-        co_await top->next();
-        if (top->valid()) {
-            heap_[0].key = top->key();  // refresh cached key after advance
-            siftDown(0);
-        } else {
-            // Remove from heap: swap with last, pop, sift down
-            heap_[0] = heap_.back();
-            heap_.pop_back();
-            if (!heap_.empty())
-                siftDown(0);
-        }
+    while (!heap_.empty() && heap_[0].key == currentKey_) {
+        co_await sources_[heap_[0].sourceIndex]->next();
+        refreshTop();
     }
 
     co_await findNext();
@@ -105,29 +146,16 @@ seastar::future<> MergeIterator::findNext() {
     // Skip tombstones: the top of the heap is the winning entry for each key.
     // If it's a tombstone, skip all sources at that key and try the next key.
     while (!heap_.empty()) {
-        auto& winner = sources_[heap_[0].sourceIndex];
-        if (!winner->isTombstone()) {
-            // Live entry — set current and return
-            currentKey_.assign(heap_[0].key.data(), heap_[0].key.size());
-            currentValue_ = winner->value();
-            valid_ = true;
+        if (!sources_[heap_[0].sourceIndex]->isTombstone()) {
+            selectTop();
             co_return;
         }
 
         // Tombstone: skip all sources at this key
         std::string tombstoneKey(heap_[0].key);
         while (!heap_.empty() && heap_[0].key == tombstoneKey) {
-            auto& src = sources_[heap_[0].sourceIndex];
-            co_await src->next();
-            if (src->valid()) {
-                heap_[0].key = src->key();  // refresh cached key after advance
-                siftDown(0);
-            } else {
-                heap_[0] = heap_.back();
-                heap_.pop_back();
-                if (!heap_.empty())
-                    siftDown(0);
-            }
+            co_await sources_[heap_[0].sourceIndex]->next();
+            refreshTop();
         }
     }
 

@@ -16,6 +16,7 @@
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/when_all.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/defer.hh>
 #include <seastar/util/later.hh>
 #include <set>
@@ -121,9 +122,30 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processRollupSeries(
             cursor.tombstones = file->getTombstones()->getTombstoneRanges(seriesId);
         cursors.push_back(std::move(cursor));
     }
+    const uint64_t ttlCutoff = policy ? policy->ttlCutoff : 0;
+    uint64_t maxStageThreshold = 0;
+    bool canDownsample = false;
+    auto method = policy ? policy->downsampleMethod : timestar::AggregationMethod::AVG;
+    if (policy && policy->stageCount > 0) {
+        if constexpr (std::is_same_v<T, double> || std::is_same_v<T, int64_t>) {
+            canDownsample = true;
+        } else if (policy->nonNumericFold && method == timestar::AggregationMethod::LATEST) {
+            canDownsample = true;
+        }
+        if (canDownsample) {
+            for (uint8_t k = 0; k < policy->stageCount; ++k) {
+                maxStageThreshold = std::max(maxStageThreshold, policy->stages[k].threshold);
+            }
+        }
+    }
+
     auto refill = [&](Cursor& cursor) -> seastar::future<> {
         while (!cursor.data && cursor.nextBlock < cursor.blocks.size()) {
             auto block = cursor.blocks[cursor.nextBlock++];
+            // Whole-block TTL elimination before DMA read.
+            if (ttlCutoff > 0 && block.maxTime < ttlCutoff) {
+                continue;
+            }
             cursor.data =
                 co_await cursor.file->template readSingleBlock<T>(block, 0, UINT64_MAX, cursor.dictionary.get());
             cursor.point = 0;
@@ -134,32 +156,118 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processRollupSeries(
     for (auto& cursor : cursors)
         co_await refill(cursor);
     RollupStream<T> folder;
+    constexpr size_t kRollupSpillThreshold = MERGE_CHUNK_POINTS / 8;
+    if (sink) {
+        folder.timestamps.reserve(kRollupSpillThreshold);
+        folder.values.reserve(kRollupSpillThreshold);
+        folder.states.reserve(kRollupSpillThreshold);
+    }
     uint64_t lastRawTs = 0;
     bool haveRaw = false;
     size_t sinceYield = 0;
+
+    auto resolveInterval = [&](uint64_t ts) -> uint64_t {
+        if (!canDownsample || ts >= maxStageThreshold) {
+            return 0;
+        }
+        uint64_t interval = 0;
+        for (uint8_t k = 0; k < policy->stageCount; ++k) {
+            if (ts < policy->stages[k].threshold)
+                interval = policy->stages[k].interval;
+        }
+        return interval;
+    };
+
     while (true) {
         Cursor* winner = nullptr;
+        uint64_t nextCursorTs = std::numeric_limits<uint64_t>::max();
         auto stateOf = [](const Cursor& cursor) {
             return cursor.data->rollups.empty() ? RollupState{} : cursor.data->rollups[cursor.point];
         };
         for (auto& cursor : cursors) {
             if (!cursor.data)
                 continue;
+            const auto ts = cursor.data->timestamps[cursor.point];
             if (!winner) {
                 winner = &cursor;
                 continue;
             }
-            const auto ts = cursor.data->timestamps[cursor.point];
             const auto best = winner->data->timestamps[winner->point];
             const auto width = stateOf(cursor).interval;
             const auto bestWidth = stateOf(*winner).interval;
             if (ts < best ||
                 (ts == best &&
-                 (width > bestWidth || (width == bestWidth && cursor.file->dataRank() > winner->file->dataRank()))))
+                 (width > bestWidth || (width == bestWidth && cursor.file->dataRank() > winner->file->dataRank())))) {
+                if (best < nextCursorTs)
+                    nextCursorTs = best;
                 winner = &cursor;
+            } else if (ts < nextCursorTs) {
+                nextCursorTs = ts;
+            }
         }
         if (!winner)
             break;
+
+        // Tight single-cursor run loop when the winning block is pure raw points,
+        // has no tombstones, and stays strictly below every other cursor's head.
+        if (winner->data->rollups.empty() && winner->tombstones.empty() &&
+            winner->data->timestamps[winner->point] < nextCursorTs) {
+            const auto& tsVec = winner->data->timestamps;
+            const auto& valVec = winner->data->values;
+            const size_t blockLen = tsVec.size();
+            size_t pt = winner->point;
+            while (pt < blockLen) {
+                const uint64_t ts = tsVec[pt];
+                if (ts >= nextCursorTs)
+                    break;
+                T value = valVec[pt++];
+                ++result.pointsRead;
+                // Collapse duplicate timestamps within this same raw block (LWW).
+                while (pt < blockLen && tsVec[pt] == ts) {
+                    value = valVec[pt++];
+                    ++result.pointsRead;
+                    ++result.duplicatesRemoved;
+                }
+                bool skip = (ttlCutoff > 0 && ts < ttlCutoff);
+                if (haveRaw && lastRawTs == ts) {
+                    skip = true;
+                    ++result.duplicatesRemoved;
+                }
+                lastRawTs = ts;
+                haveRaw = true;
+                if (!skip) {
+                    folder.add(ts, value, RollupState{}, resolveInterval(ts), method);
+                }
+                if (++sinceYield >= 16384) {
+                    break;
+                }
+                if (sink && folder.timestamps.size() >= kRollupSpillThreshold) {
+                    break;
+                }
+            }
+            winner->point = pt;
+            if (winner->point == blockLen) {
+                winner->data.reset();
+                co_await refill(*winner);
+            }
+            if (sink && folder.timestamps.size() >= kRollupSpillThreshold) {
+                result.pointsWritten += folder.timestamps.size();
+                co_await sink(std::move(folder.timestamps), std::move(folder.values), std::move(folder.states));
+                folder.timestamps.clear();
+                folder.values.clear();
+                folder.states.clear();
+                folder.timestamps.reserve(kRollupSpillThreshold);
+                folder.values.reserve(kRollupSpillThreshold);
+                folder.states.reserve(kRollupSpillThreshold);
+                result.emittedViaSink = true;
+            }
+            if (sinceYield >= 16384) {
+                sinceYield = 0;
+                co_await seastar::coroutine::maybe_yield();
+            }
+            continue;
+        }
+
         const uint64_t ts = winner->data->timestamps[winner->point];
         T value = winner->data->values[winner->point];
         const auto state = stateOf(*winner);
@@ -192,37 +300,26 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processRollupSeries(
             haveRaw = true;
         }
         if (!skip) {
-            uint64_t interval = 0;
-            auto method = policy ? policy->downsampleMethod : timestar::AggregationMethod::AVG;
-            if (policy) {
-                if constexpr (std::is_same_v<T, double> || std::is_same_v<T, int64_t>) {
-                    for (uint8_t k = 0; k < policy->stageCount; ++k) {
-                        if (ts < policy->stages[k].threshold)
-                            interval = policy->stages[k].interval;
-                    }
-                } else if (policy->nonNumericFold && method == timestar::AggregationMethod::LATEST) {
-                    for (uint8_t k = 0; k < policy->stageCount; ++k) {
-                        if (ts < policy->stages[k].threshold)
-                            interval = policy->stages[k].interval;
-                    }
-                }
-            }
+            const uint64_t interval = resolveInterval(ts);
             if (interval && state.folded() && state.aggregation() != method) {
                 throw std::runtime_error("Cannot change the method of already downsampled series " + seriesId.toHex());
             }
             folder.add(ts, value, state, interval, method);
         }
-        if (sink && folder.timestamps.size() >= MERGE_CHUNK_POINTS / 8) {
+        if (sink && folder.timestamps.size() >= kRollupSpillThreshold) {
             result.pointsWritten += folder.timestamps.size();
             co_await sink(std::move(folder.timestamps), std::move(folder.values), std::move(folder.states));
             folder.timestamps.clear();
             folder.values.clear();
             folder.states.clear();
+            folder.timestamps.reserve(kRollupSpillThreshold);
+            folder.values.reserve(kRollupSpillThreshold);
+            folder.states.reserve(kRollupSpillThreshold);
             result.emittedViaSink = true;
         }
         if (++sinceYield >= 16384) {
             sinceYield = 0;
-            co_await seastar::yield();
+            co_await seastar::coroutine::maybe_yield();
         }
     }
     folder.finish();
@@ -250,9 +347,28 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
         rollup = rollup && retention->second->nonNumericFold &&
                  retention->second->downsampleMethod == timestar::AggregationMethod::LATEST;
     }
+    bool anySourceHasRollups = false;
     for (const auto& source : sources)
-        rollup |= source->hasRollups(seriesId);
-    if (rollup)
+        anySourceHasRollups |= source->hasRollups(seriesId);
+    // If no source carries existing rollups and every source's series minTime is
+    // strictly newer than every downsampling stage threshold, no point in this
+    // series qualifies for downsampling — stay on the standard path (which can
+    // zero-copy carry blocks directly).
+    if (rollup && !anySourceHasRollups) {
+        uint64_t maxStageThreshold = 0;
+        for (uint8_t k = 0; k < retention->second->stageCount; ++k) {
+            maxStageThreshold = std::max(maxStageThreshold, retention->second->stages[k].threshold);
+        }
+        bool anyPointEligible = false;
+        for (const auto& source : sources) {
+            if (source->getSeriesMinTime(seriesId) < maxStageThreshold) {
+                anyPointEligible = true;
+                break;
+            }
+        }
+        rollup = anyPointEligible;
+    }
+    if (rollup || anySourceHasRollups)
         co_return co_await processRollupSeries<T>(seriesId, sources, seriesRetention, std::move(sink));
     if (blockAlign == 0) {
         blockAlign = MaxPointsPerBlock();
@@ -404,7 +520,13 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
         }
     }
 
-    bool hasPerPointRetention = (ttlCutoff > 0);
+    // Only disable zero-copy carry if at least one remaining block straddles
+    // ttlCutoff (whole expired blocks with maxTime < ttlCutoff were already
+    // dropped above, so blocks with minTime >= ttlCutoff contain zero expired points).
+    bool hasPerPointRetention =
+        (ttlCutoff > 0) &&
+        std::any_of(blockMeta.begin(), blockMeta.end(),
+                    [ttlCutoff](const BlockMetadata<T>& meta) { return meta.minTime < ttlCutoff; });
 
     // String dictionaries (STR2 blocks store per-file dictionary IDs): the
     // zero-copy carry is only sound when the output file's index entry can

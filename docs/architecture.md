@@ -105,6 +105,49 @@ Key prefixes separate index types within the LSM-tree:
 - **Block cache** (8 MB/shard LRU) for hot SSTable blocks
 - **Streaming SSTable writes** (256 KB buffer, bounded memory)
 
+## Document Store
+
+An optional second store in the same process (`[docstore] enabled = true`),
+serving [keyed tables](api-kv.md) and [document collections](api-docdb.md). It
+shares no files, memtables or caches with the time-series engine.
+
+```
+                 connection shard                         owner shard
+HTTP request ──► route by (ns, partition) ──invoke_on──►  per-partition lock
+                 body bytes forwarded                     read previous version
+                 (not parsed here)                        build one write batch ──► WAL ──► memtable
+                                                          publish change events        │
+                 response bytes ◄──────────────────────── release lock, await fsync    ▼
+                                                                                    SSTables
+```
+
+- **One LSM per shard**, at `shard_N/docstore/`. It is the same engine the
+  metadata index uses (`LsmStore`: memtable, WAL, SSTables, manifest,
+  compaction), as a separate instance.
+- **Placement by partition.** An item is addressed
+  `(ns, partition, table, sortKey)`; `hash(ns, partition)` picks one of 4,096
+  virtual shards, which map to cores. A document collection is a partition, so
+  its documents, its secondary indexes, its change-feed subscribers and its
+  write lock are all on one core and a write to it never coordinates across
+  shards. Load spreads because there are many partitions, not because one is
+  split.
+- **Keys start with the virtual shard.** A partition is one contiguous key
+  range and so is a virtual shard, so changing the shard count re-routes the
+  store by range at startup.
+- **Writes** are serialised per partition and acknowledged after a group
+  fsync. Because a memtable only grows with new keys, the store also flushes
+  when its WAL reaches `docstore.max_wal_bytes` — otherwise a small table
+  rewritten continuously would never flush.
+- **Queries** scan a collection's key range in id order, deciding each
+  document by the cheapest route that can: nothing at all for `{}`, a byte
+  prefilter, conditions read from the canonical JSON text, or a parsed
+  document. Results are pulled one bounded page at a time, so a large result
+  never exists in one piece.
+- **Adaptive indexes.** The server tracks which conditions keep reading
+  documents they do not return, on collections large enough to matter, and
+  builds, uses and retires secondary indexes on its own. An index only ever
+  nominates candidates; the full query decides.
+
 ## Compression
 
 | Data Type | Algorithm | Notes |

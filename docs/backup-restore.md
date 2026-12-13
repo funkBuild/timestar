@@ -9,6 +9,7 @@ shard_0/
   wal/          # Write-ahead log files (.wal)
   tsm/          # Time-structured merge files (.tsm)
   native_index/ # NativeIndex SSTable + WAL files for metadata
+  docstore/     # Document store SSTable + WAL files (only when [docstore] enabled)
 shard_1/
   wal/
   tsm/
@@ -19,6 +20,7 @@ shard_1/
 - **`wal/`** -- Write-ahead log entries. WAL files record every write and delete before it is applied to the in-memory store. They are used to recover data that has not yet been flushed to TSM files.
 - **`tsm/`** -- Immutable TSM data files containing compressed time series blocks (float, bool, string, integer). Once written, TSM files are never modified -- only replaced during compaction.
 - **`native_index/`** -- LSM-tree metadata index (SSTables and a WAL). Stores series-to-ID mappings, tag postings, day bitmaps, HyperLogLog sketches, and bloom filters. Each shard's index is independent.
+- **`docstore/`** -- The document store (keyed tables and document collections), present only when `[docstore] enabled = true`. An LSM tree like the index, but it is **primary data**: unlike `native_index/` it cannot be rebuilt from anything else, so it must be in every backup. Back it up the same way (stop the server, or copy `wal/` together with the SSTables and manifest).
 
 ## Online Backup Procedure
 

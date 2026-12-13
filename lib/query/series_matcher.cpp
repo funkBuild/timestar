@@ -96,25 +96,39 @@ bool SeriesMatcher::matchesTag(const std::string& tagValue, const std::string& s
 static constexpr size_t MAX_REGEX_CACHE_SIZE = 1024;
 
 bool SeriesMatcher::matchesWildcard(const std::string& value, const std::string& pattern) {
-    // Cache compiled regex per pattern to avoid ~10-100us recompilation per call.
-    // Thread-local is safe under Seastar's one-thread-per-shard model.
-    static thread_local std::unordered_map<std::string, std::regex> cache;
-
-    auto it = cache.find(pattern);
-    if (it == cache.end()) {
-        if (cache.size() >= MAX_REGEX_CACHE_SIZE) {
-            cache.clear();
-        }
-        std::string regexPattern = wildcardToRegex(pattern);
-        try {
-            auto [ins, _] = cache.emplace(pattern, std::regex(regexPattern));
-            it = ins;
-        } catch (const std::regex_error& e) {
-            throw std::invalid_argument(std::string("invalid wildcard pattern '") + pattern + "': " + e.what());
-        }
+    // Fast paths for the most common glob shapes (zero allocations, no regex).
+    if (pattern.size() == 1 && pattern[0] == '*') {
+        return true;
     }
 
-    return std::regex_match(value, it->second);
+    // Iterative two-pointer glob matcher supporting '*' (any sequence) and
+    // '?' (any single character). O(N*M) worst-case, O(N) typical, zero
+    // allocations, immune to regex compilation overhead and stack overflow.
+    const char* v = value.data();
+    const char* const vEnd = v + value.size();
+    const char* p = pattern.data();
+    const char* const pEnd = p + pattern.size();
+    const char* starP = nullptr;
+    const char* starV = nullptr;
+
+    while (v < vEnd) {
+        if (p < pEnd && (*p == '?' || *p == *v)) {
+            ++p;
+            ++v;
+        } else if (p < pEnd && *p == '*') {
+            starP = ++p;
+            starV = v;
+        } else if (starP != nullptr) {
+            p = starP;
+            v = ++starV;
+        } else {
+            return false;
+        }
+    }
+    while (p < pEnd && *p == '*') {
+        ++p;
+    }
+    return p == pEnd;
 }
 
 void SeriesMatcher::validateRegexSafety(const std::string& pattern) {

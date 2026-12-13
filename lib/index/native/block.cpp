@@ -95,14 +95,7 @@ void BlockBuilder::reset() {
 
 // --- BlockReader ---
 
-uint32_t BlockReader::decodeFixed32(const char* p) {
-    return static_cast<uint32_t>(static_cast<uint8_t>(p[0])) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24);
-}
-
-bool BlockReader::decodeVarint32(const char*& p, const char* limit, uint32_t& result) {
+bool BlockReader::decodeVarint32Slow(const char*& p, const char* limit, uint32_t& result) {
     result = 0;
     for (int shift = 0; shift < 35 && p < limit; shift += 7) {
         uint8_t byte = static_cast<uint8_t>(*p);
@@ -246,6 +239,140 @@ void BlockReader::Iterator::seek(std::string_view target) {
     while (valid_ && key_ < target) {
         next();
     }
+}
+
+bool BlockReader::findExact(std::string_view target, std::string_view& outValue) const {
+    if (!valid_ || restartCount_ == 0) {
+        return false;
+    }
+
+    const char* const base = data_.data();
+    const char* const limit = base + dataSize_;
+
+    // Binary search over restart points to find the last restart point <= target.
+    size_t lo = 0;
+    size_t hi = restartCount_;
+    while (lo + 1 < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const uint32_t restartOffset = decodeFixed32(restartsBase_ + mid * 4);
+        if (restartOffset >= dataSize_) {
+            return false;
+        }
+        const char* p = base + restartOffset;
+        uint32_t shared, unshared, valLen;
+        if (!decodeVarint32(p, limit, shared) || !decodeVarint32(p, limit, unshared) ||
+            !decodeVarint32(p, limit, valLen) ||
+            static_cast<size_t>(limit - p) < static_cast<size_t>(unshared) + valLen) {
+            return false;
+        }
+        const std::string_view restartKey(p, unshared);
+        const int cmp = restartKey.compare(target);
+        if (cmp < 0) {
+            lo = mid;
+        } else if (cmp == 0) {
+            outValue = std::string_view(p + unshared, valLen);
+            return true;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const uint32_t regionStart = decodeFixed32(restartsBase_ + lo * 4);
+    const size_t regionEnd = (lo + 1 < restartCount_) ? decodeFixed32(restartsBase_ + (lo + 1) * 4) : dataSize_;
+    if (regionStart >= dataSize_ || regionEnd > dataSize_ || regionStart > regionEnd) {
+        return false;
+    }
+
+    const char* p = base + regionStart;
+    const char* const regionLimit = base + regionEnd;
+
+    auto mismatchOffset = [](const char* a, size_t aLen, const char* b, size_t bLen) -> size_t {
+        const size_t n = std::min(aLen, bLen);
+        size_t i = 0;
+        while (i + 8 <= n) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, a + i, 8);
+            std::memcpy(&wb, b + i, 8);
+            if (wa != wb) {
+                return i + static_cast<size_t>(__builtin_ctzll(wa ^ wb) >> 3);
+            }
+            i += 8;
+        }
+        while (i < n && a[i] == b[i]) {
+            ++i;
+        }
+        return i;
+    };
+
+    // Track common prefix length between the previous scanned key and `target`.
+    size_t matched = 0;
+    bool first = true;
+
+    while (p < regionLimit) {
+        uint32_t shared, unshared, valLen;
+        if (!decodeVarint32(p, limit, shared) || !decodeVarint32(p, limit, unshared) ||
+            !decodeVarint32(p, limit, valLen) ||
+            static_cast<size_t>(limit - p) < static_cast<size_t>(unshared) + valLen) {
+            return false;
+        }
+
+        if (!first) {
+            if (shared > matched) {
+                // New key shares the mismatch byte with prevKey (< target), so newKey < target.
+                p += static_cast<size_t>(unshared) + valLen;
+                continue;
+            }
+            if (shared < matched) {
+                // Sorted keys: newKey diverged before `matched`, so newKey > target.
+                return false;
+            }
+        }
+        first = false;
+
+        const char* const remData = target.data() + shared;
+        const size_t remLen = target.size() - shared;
+        const size_t m = mismatchOffset(p, unshared, remData, remLen);
+        if (m == unshared && m == remLen) {
+            outValue = std::string_view(p + unshared, valLen);
+            return true;
+        }
+        if (m == remLen || (m < unshared && static_cast<unsigned char>(p[m]) > static_cast<unsigned char>(remData[m]))) {
+            return false;
+        }
+        matched = shared + m;
+        p += static_cast<size_t>(unshared) + valLen;
+    }
+
+    return false;
+}
+
+size_t BlockReader::restartsBelow(std::string_view bound) const {
+    if (!valid_ || restartCount_ == 0) {
+        return 0;
+    }
+    const char* const base = data_.data();
+    const char* const limit = base + dataSize_;
+    size_t lo = 0;
+    size_t hi = restartCount_;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const uint32_t restartOffset = decodeFixed32(restartsBase_ + mid * 4);
+        if (restartOffset >= dataSize_) {
+            hi = mid;
+            continue;
+        }
+        const char* p = base + restartOffset;
+        uint32_t shared, unshared, valLen;
+        if (decodeVarint32(p, limit, shared) && decodeVarint32(p, limit, unshared) &&
+            decodeVarint32(p, limit, valLen) &&
+            static_cast<size_t>(limit - p) >= static_cast<size_t>(unshared) + valLen &&
+            std::string_view(p, unshared) < bound) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
 }
 
 }  // namespace timestar::index

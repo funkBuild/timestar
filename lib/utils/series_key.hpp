@@ -1,9 +1,24 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <map>
 #include <string>
 
 namespace timestar {
+
+namespace detail {
+constexpr std::array<uint8_t, 256> makeSeriesKeyEscapeTable() {
+    std::array<uint8_t, 256> t{};
+    t[static_cast<unsigned char>('\\')] = 1;
+    t[static_cast<unsigned char>('"')] = 1;
+    t[static_cast<unsigned char>(',')] = 1;
+    t[static_cast<unsigned char>('=')] = 1;
+    t[static_cast<unsigned char>(' ')] = 1;
+    return t;
+}
+inline constexpr auto kSeriesKeyEscape = makeSeriesKeyEscapeTable();
+}  // namespace detail
 
 // Characters that are structural in the canonical series-key encoding
 // ("measurement,tag=val field").  Each must be backslash-escaped inside a
@@ -15,10 +30,24 @@ namespace timestar {
 // validation because it is the separator byte inside index KV keys.  Every other
 // byte (alphanumeric, spaces, symbols) is allowed and round-trips.
 inline void appendEscapedSeriesKeyComponent(std::string& out, const std::string& s) {
-    for (char c : s) {
-        if (c == '\\' || c == '"' || c == ',' || c == '=' || c == ' ')
-            out += '\\';
-        out += c;
+    const char* p = s.data();
+    const char* const end = p + s.size();
+    const char* run = p;
+    while (p < end) {
+        if (detail::kSeriesKeyEscape[static_cast<unsigned char>(*p)]) [[unlikely]] {
+            if (p > run) {
+                out.append(run, static_cast<size_t>(p - run));
+            }
+            out.push_back('\\');
+            out.push_back(*p);
+            ++p;
+            run = p;
+        } else {
+            ++p;
+        }
+    }
+    if (p > run) {
+        out.append(run, static_cast<size_t>(p - run));
     }
 }
 

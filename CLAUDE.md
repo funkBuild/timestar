@@ -100,13 +100,17 @@ Test files include:
 ### Expected Test Results
 
 When all tests pass, you should see:
-- **C++ unit tests** (`timestar_unit_test`): 4013+ tests across 358+ test suites, all passing.
+- **C++ unit tests** (`timestar_unit_test`): 4311+ tests across 388+ test suites, all passing
+  (the document store suites included).
   CI runs it as `CI=true ./test/timestar_unit_test -c 2`: with `CI` set, a multi-shard test that
   would be skipped for lack of a second shard FAILS instead. With `-c 1` those tests (10) skip.
 - **Other C++ suites**: `timestar_perf_test` 46, `timestar_integration_test` 44,
   `timestar_e2e_test` 45, `timestar_http_test` 38 (`timestar_test` is unit + integration + e2e +
   perf in one binary: 4142+)
-- **Jest Tests**: 198 tests from 14 test suites, all passing
+- **Jest Tests**: 198 tests from 14 test suites, all passing. The document-store suites are
+  skipped unless asked for: `TIMESTAR_DOCSTORE=1` adds `docstore_api` (18) and the transport half of
+  `dynamodb_api` (5); with `DYNAMODB_LOCAL_URL` as well, all 19 of `dynamodb_api` run — 235 tests in
+  16 suites.
 - **Standalone Tests**: 8 tests, all passing
 - A plain `make` builds every target, including `test/benchmark/*`; `ctest -L benchmark` runs
   those six (the compaction benchmark takes ~4 minutes)
@@ -125,6 +129,12 @@ bodies doing CPU-bound work on the reactor thread, not from the code under test.
 - `build/bin/forecast_benchmark` - Forecasting benchmark
 - `build/test/timestar_unit_test` - Unit tests using Google Test
 - `build/test/timestar_test` - Full test suite (unit + integration)
+- `build/test/timestar_docstore_test` - Document store and LSM store suites only
+- `build/test/benchmark/docstore_benchmark` - Document store benchmark
+- `build/test/benchmark/docstore_codec_benchmark` - Document JSON codec stages in isolation
+- `build/test/benchmark/table_benchmark` - Table store through the DynamoDB protocol front-end
+- `build/test/benchmark/lsm_fill_benchmark` - Fills one LSM store and reports compaction sizes and write stalls (writes tens of gigabytes)
+- `build/test/benchmark/dynamodb_http_load` - Socket load generator for the DynamoDB endpoint (needs a running server)
 
 ## Architecture
 
@@ -283,12 +293,284 @@ doubled). The rules that must not drift:
   adoption on, with every batch treated as foreign, and with adoption off (the `RunAdoption` seam), and
   requires identical series, bit-identical running stats and byte-identical TSM files.
 
+## Document Store (a second store in the same process)
+
+`lib/docstore/` serves keyed tables (`/kv`) and document collections (`/docdb`) — iot-core's
+`DeviceShadow` / `ShadowSyncState` and `DocumentDb` — and, in the same store, DynamoDB-style tables
+(next section). It is **off by default**
+(`[docstore] enabled = true`). API in `docs/api-kv.md` and `docs/api-docdb.md`; the design record,
+including where the build departed from the plan, is `docs/docstore-implementation-plan.md`.
+
+It shares nothing with the time-series engine: a separate `seastar::sharded<DocStore>` with its own
+LSM per shard at `shard_N/docstore/`. Both it and `NativeIndex` are clients of **`LsmStore`**
+(`lib/index/native/lsm_store.hpp`) — memtable + WAL + SSTables + manifest + compaction — which was
+extracted from `NativeIndex` so a second instance could exist. Two instances on a shard share no
+state; `SSTableReader` takes its block-read limiter per reader for exactly that reason (it used to be
+a thread-local that a second store would have overwritten).
+
+The rules that must not drift:
+
+- **A partition lives on one shard.** An item is addressed `(ns, partition, table, sortKey)`; a
+  document collection is a partition whose table is `""` and whose sort key is the document id.
+  `docstore::ownerShard(ns, partition)` is the single definition of routing
+  (`XXH3_64(partition, seed = XXH3_64(ns)) & 4095`, then the placement table). The table name is
+  deliberately not hashed. Every `DocStore` method must run on the owner; handlers get there with
+  `invoke_on` and keep their arguments alive across the call.
+- **Key layout, hash and value envelope are on-disk format** (`docstore_keys.hpp`), pinned by
+  `docstore_keys_test.cpp`. Every key starts with its virtual shard, which is what lets a
+  shard-count change re-route by range (`docstore_reroute.cpp`, a step of `ShardRebalancer`).
+  Documents have no other source: unlike the index they cannot be rebuilt after a rebalance.
+- **Writes to a partition are serialised** by a per-partition lock held across the whole
+  read-modify-write (that is what makes `update` and conditional puts atomic). The lock is released
+  *before* waiting for the fsync, so one partition's writes share fsync rounds. Nothing is kept for
+  an idle partition — production has ten thousand collections per shard.
+- **One canonical JSON form** (`writeJson`, `doc_json.cpp`): numbers as ECMAScript writes them,
+  object keys in insertion order. "Unchanged means nothing written" compares those bytes, and the
+  matcher's byte-needle prefilter is only sound because documents and needles come from one writer.
+- **The matcher and updater are ports of iot-core's JavaScript**, held to it by golden vectors
+  generated from the JS itself (`test/fixtures/docdb/generate_vectors.mjs`). The deliberate
+  differences are tagged in the vectors and listed in `docs/api-docdb.md`; anything else that
+  differs is a bug. Regenerate the vectors when iot-core's dialect changes — a diff means its
+  behaviour moved.
+- **A write that is already canonical is stored as sent.** `isCanonicalJson` (`doc_canonical.cpp`)
+  answers true ONLY when the text is byte-for-byte what `writeJson(parseJson(text))` would produce;
+  insert and put then skip the DOM entirely. Whitespace, another spelling of a number, an escape the
+  writer would not emit, a repeated key, invalid UTF-8 — anything it is not sure of — is "no", and
+  the parse-and-rewrite route decides. That route remains the definition of what a write stores:
+  `CanonicalVerdictAgreesWithParseAndRewrite` (mutated documents),
+  `NumbersAreJudgedAsConversionWouldJudgeThem` (the digit-only number shortcut) and
+  `FastInsertRouteStoresWhatTheGeneralRouteWould` hold it there. Any change to `writeJson` or
+  `appendJsNumber` has to keep those passing or narrow what the verifier accepts.
+- **Document text is walked without a DOM by one walker** (`doc_raw.cpp`): the raw matcher, index
+  entry values (`encodeIndexValueAt` — `RawIndexValueAgreesWithTheDom`) and the insert route's id
+  lookup. It may answer "unsupported" (a path through an array) but never differently from the DOM.
+- **The SIMD kernels work on 64-byte bitmask blocks** (`doc_scan_simd.cpp`) and are held to their
+  byte-at-a-time definitions on arbitrary bytes, not just valid JSON
+  (`ContainerSkipMatchesTheByteAtATimeWalk`, `AttentionBitmapMatchesTheByteAtATimeScan`). Do not
+  replace them with "find the next special byte" loops restarted per hit: that design measured at
+  half the scalar speed on dense structure.
+- **Three ways to decide a match, one answer**: an empty query, the raw route
+  (`Matcher::matchesRaw`, conditions read straight from canonical text), and the DOM matcher. The
+  raw route may answer "undecided" but never differently — `MatchesRawAgreesWithTheDomMatcher`. The
+  same contract as "Aggregation Internals" above.
+- **An index is only a faster route to the same answer.** Candidates from an index are always
+  re-checked by the full matcher, so a stale entry costs a read, never a wrong result; the one
+  invariant is that a READY index has an entry for every document whose value at the path is a
+  scalar. Results come back in id order on every route. `IndexesNeverChangeAnAnswer` runs a
+  randomised workload with indexes off, building, ready and dropping against an in-memory model.
+- **Adaptive indexing is gated by size.** No statistics exist for a collection until a scan of it
+  has read `index_min_collection_bytes`. `index_mode` defaults to `"advise"` (track and report,
+  build nothing).
+- **Overwrite-heavy tables need the WAL bound.** A memtable only grows with new keys, so the
+  docstore also flushes at `docstore.max_wal_bytes`; without it a few megabytes of shadows rewritten
+  all day would never flush and the WAL would grow without limit. (`NativeIndex` leaves it off.)
+- **The LSM's WAL is a group commit, and its I/O stays off the write path** (`index_wal.cpp`,
+  shared with `NativeIndex`). Things that each cost a multiple in write throughput, or a stall for
+  every writer, when they were otherwise, and must stay as they are:
+  - `IndexWAL::sync()` covers every record appended before the round started and a caller whose
+    records a round has covered returns without another (`durableCount_` against the caller's
+    `appendCount_`). With a plain "needs sync" flag every waiter ran its own fsync as soon as
+    appends kept arriving: 32 writers got 212 writes a second
+    (`SyncSharesRoundsUnderContinuousAppends`).
+  - One fsync per round, and **the file's size does not change between rounds**. A write past the
+    end of the file, or a truncate, makes the next `fdatasync` commit the filesystem journal: 9 ms a
+    round against 3.6 ms on ext4 (reserving space with `fallocate` does not help; the blocks must
+    have been written). So `sync()` never truncates — the tail block stays zero-padded until the
+    next flush rewrites it — and when a round reaches the end of the file it zero-fills 1–4 MB
+    ahead of the log, which the following rounds overwrite. Replay stops at zeros without
+    complaint; `close()` trims the file (`SyncPadsTheLastBlockAndCloseTrimsIt`,
+    `SyncZeroFillsAheadSoLaterRoundsDoNotGrowTheFile`). `rotate()` does not: every writer waits for
+    it, and the file is deleted as soon as its memtable is an SSTable.
+  - **A round waits briefly for the writers the last one released** (`gatherWriters()`). Clients
+    that wait for one write before sending the next otherwise settle into two groups that take
+    turns, and every write costs two rounds. The wait follows the arrivals, ends as soon as they
+    dry up, never applies to a lone writer, and backs off when nobody comes
+    (`ReleasedWritersJoinTheNextRound`, `GatheringDoesNotHoldUpALoneWriter`).
+  - A full buffer is written by `flushIfDue()`, which `LsmStore::writeBatch` calls **after**
+    releasing the flush mutex, with no fsync: the writer that filled it waits for the disk, the
+    writers behind it do not. `append()` itself only waits at `BACKPRESSURE_BYTES`.
+  - `maybeFlushMemTable` syncs the WAL **before** taking the flush mutex, so the fsync that ends
+    the generation (under the mutex) has almost nothing left to do.
+  - **Nobody waits for a chain of compactions.** They run in a fiber of their own beside the flushes
+    (`compactionLoop`); one after another, a writer once waited 41 s behind a dozen. While a flush is
+    running the memtable overshoots; writers wait only when the log holds twice `max_wal_bytes`, or
+    both memtables together two write buffers, which is what the start-up memory check budgets
+    (`flushOverdue()`), or 24 L0 files are waiting. `flushMemTable()` leaves the store settled and is
+    where a compaction failure is reported. `WritesDuringFlushesAreKeptAndBounded`,
+    `ReadsAndWritesDuringCompactionsAgreeWithAModel`.
+  - A flush or compaction yields by input **bytes** (`SSTableWriter::flushAdvised()`), not entries:
+    a thousand entries can be 250 MB to compress.
+- **Which of two SSTables is newer is decided by level, then by file number** (`newerFile()`), never
+  by the number alone: a compaction's output is numbered when it is written and holds data as old as
+  its inputs. Everything that resolves versions — reads, scans, compaction — uses it, and files must
+  leave a level oldest first. This is what lets a flush finish during a compaction.
+- **No compaction grows with the store.** The last level (L3) is a run of files that do not overlap,
+  cut at `maxFileBytes`; a job into it rewrites only what lies beneath the L2 files it takes, within
+  `maxJobBytes`, and may take an L2 file only together with every older L2 file it overlaps. The next
+  job is the level furthest past its threshold — always taking L0 first let L1 pile up into one 7 GB
+  job. A commit lists its outputs before its removals and removes inputs oldest first, so that any
+  prefix of the write a crash leaves is correct (`ATornCompactionCommitChangesNoAnswer`,
+  `TheLastLevelIsCompactedInPieces`). `./test/benchmark/lsm_fill_benchmark -c 1 --mb 7168` shows it
+  at full size (it writes tens of gigabytes).
+- **Scans step without a coroutine inside a block** (`tryNext()` on iterators, sources and
+  `MergeIterator`; a ready future in the descending scan's `prev()`): a frame per row per source was
+  half the cost of a scan. `tryNext()` returning
+  false means "nothing lost, call `next()`"; it must never half-skip a tombstone, which would bring
+  an older value back. Loops that use it check `seastar::need_preempt()` themselves, because it is
+  `co_await` that yields. Descending scans decode a block one restart region at a time. Both are
+  held to a model by `ScansAgreeWithAModelAcrossGenerations`.
+- **A merged scan owns a memtable value it has selected** (`IteratorSource::valueMayChange`): the
+  caller reads it after other fibers may have run, and a write to that key replaces the memtable's
+  string (`AMemtableValueSurvivesAConcurrentOverwrite`).
+- **Read a request body before replying.** A reply sent with the body unread makes Seastar close
+  the connection, which fails a keep-alive client's *next* request. The `/kv` and `/docdb` handlers
+  read first, then validate.
+- **The empty sort key is `…/item`, not `…/items/`**: the router drops a trailing slash.
+
+Tests: `./test/timestar_docstore_test -c 2` is a small binary with just these suites (also part of
+`timestar_unit_test`); `TIMESTAR_DOCSTORE=1 npm test -- docstore_api` runs the HTTP suite against a
+server started with `TIMESTAR_DOCSTORE_ENABLED=true` (without the variable it reports as skipped);
+`./test/benchmark/docstore_benchmark -c 1` is the benchmark, and
+`./test/benchmark/docstore_codec_benchmark` times the JSON stages alone (parse, write, verify,
+match, skip) with no reactor or storage.
+
+## Table Store (DynamoDB-style tables, inside the document store)
+
+`lib/docstore/table_*` adds declared tables with a partition key and an optional range key, global
+secondary indexes, conditional writes, transactions and TTL, and `lib/http/http_dynamodb_handler.*`
+serves them in **DynamoDB's wire protocol** (`POST /dynamodb[/{ns}]`, `X-Amz-Target`), so the AWS
+SDK and dynamoose work unchanged. API in `docs/api-dynamodb.md`; the plan, the decisions taken and
+what is still to do in `docs/table-api-plan.md` ("As built"). It lives in the document store's LSM
+(same WAL, same partition locks) under its own key tags, beside `/kv` and `/docdb`, which it does
+not touch.
+
+Layers: `table_value` (attribute values and their three spellings) -> `table_expr` (DynamoDB's
+expression languages) -> `table_schema` (declarations, key layout) -> `table_store` (one shard) ->
+`table_ops` (routing, fan-out, catalogue, transactions) -> the protocol handler.
+
+The rules that must not drift:
+
+- **DynamoDB is the specification, and DynamoDB Local is how it is checked.**
+  `test_api/http_api_tests/dynamodb_api.test.js` sends every request to both and compares the
+  answers (scripted scenarios plus a seeded random workload). A behaviour change is made there
+  first. The deliberate differences are listed in `docs/api-dynamodb.md` and tagged in that test;
+  anything else that differs is a bug. The same contract as the matcher's golden vectors.
+- **Never approximate.** A number a double cannot hold exactly is refused, not rounded
+  (`parseWireNumber`); arithmetic is decimal (`decimalAdd`: `0.1 + 0.2` is `0.3`); a feature this
+  server lacks (streams, LSIs, parallel scan, legacy parameters) is a `ValidationException`
+  naming it.
+- **Three spellings of a value, one meaning** (`table_value.hpp`): DynamoDB's typed JSON on the
+  wire, canonical plain JSON in storage (the same form `writeJson` produces, so every front-end
+  reads the same bytes), `AttrValue` in memory. A type JSON lacks is an object with one member named
+  for it — `{"$b":"<base64>"}`, `{"$ss":[…]}`, `{"$ns":[…]}`, `{"$bs":[…]}` (`isTypeMarker`) — and a
+  nested map that would look like one gains a `$`. A set's members are kept in order
+  (`normalizeSet`), so equal sets are equal bytes; DynamoDB leaves their order undefined. `storedItemToWire` (the read path: no values
+  built) must write exactly what `appendWireMap(parseStoredItem(...))` writes —
+  `EveryRouteBetweenTheSpellingsAgrees`.
+- **Key layout is on-disk format**, pinned by `table_schema_test.cpp`: `0x20 | tableId | vshard |
+  hashKey | rangeKey` for an item, `0x21 | tableId | indexId | indexKeys | vshard | hashKey |
+  rangeKey` for an index entry (its value is the vshard), `0xF0`-`0xF3` for declarations, metadata,
+  transaction intents and pending drops. The table **id**, not its name, is in the key: a dropped
+  table is purged in the background while its name is reused. Key attribute encodings are
+  order-preserving, so numeric range keys sort numerically.
+- **Routing is the document store's**: an item's shard is `ownerShard(ns, partition key value)`,
+  the table not hashed. Every `TableStore` method is shard-local; `TableOps` is the only place that
+  crosses shards. Requests carry pointers to coordinator-shard objects (schema, expressions, item)
+  that the owner only reads.
+- **A write uses the OWNING shard's declaration, not the coordinator's.** Once an index is
+  installed on a shard every write there maintains it; that is what makes adding an index to a live
+  table sound (install everywhere, then backfill under the partition locks, then publish as ready).
+- **An index entry is a pointer, checked on every read** against the item's own attributes — from
+  the item's text where the walker can answer, by parsing where it cannot
+  (`IndexReadsAgreeWhetherOrNotTheItemIsParsed`). A stale entry costs a read; a missing one would be
+  a wrong answer, so the model test also counts entries: exactly one per item per index.
+- **Fan-out reads have one global order** — the physical key with the table prefix removed — which
+  does not depend on the shard count. Each shard returns a page; nothing past the nearest "last key
+  of a shard that stopped early" is returned. A short page with a cursor is always a legal answer;
+  a page that skips a key is not.
+- **Transactions**: locks in one global order (shard, then partition key), evaluate everything,
+  then for more than one shard write an intent to the coordinator's WAL and fsync it before
+  applying. The locks are held until the intent is durably deleted — otherwise a replay after a
+  crash could overwrite a later write. `TableOps::recover()` replays intents at start-up, routed by
+  virtual shard so a re-shard in between does not matter. It must run after every shard's store has
+  started and before serving (the server and the test harnesses call it). **What an intent was built
+  on must be durable before the intent is** (`txnSyncBase`): in `interval` mode an earlier
+  single-shard transaction may still be in memory, and replaying a later intent without it brought
+  back half of it. `table_crash_test.cpp` kills a separate process (`test/crash/table_crash_worker.cpp`)
+  at every step, at random moments, during recovery, during index builds and while the data moves to
+  another shard count, and then checks that a ledger balances. A new step in the protocol needs a
+  `TxnStep` and a line there.
+- **Shard 0 is the authority for which tables exist.** A catalogue change is made durable there
+  first, under its catalogue mutex, then copied; `recover()` makes every other shard match.
+- **An expired item does not exist** for reads, conditions or updates, from the second its TTL
+  passes; it stays physically present (with its index entries) until overwritten or swept, and
+  whatever replaces or sweeps it removes those entries. TTL values more than five years old are not
+  deadlines (DynamoDB's rule).
+- **`LsmStore::scanRangeReverse` is the forward scan reversed**
+  (`ReverseScanIsTheForwardScanReversed`); descending queries depend on it.
+- **The hot operations never build the item; each such route is held to the one that does.** An
+  item of a hundred attributes costs an allocation per value to build, and that was three quarters
+  of a put, an update and a filtered read. Stored text is canonical, so these work on text and
+  answer "not sure" for anything outside a narrow shape — including every case in which the value
+  route reports an error — and the value route then runs and remains the definition:
+  - `liftItems` / `wireItemToStored` (`table_direct.cpp`): the `Item` of every put — in `PutItem`,
+    `BatchWriteItem` and `TransactWriteItems` — from request text straight to stored text, in one
+    walk over the body; the rest is parsed with each lifted item replaced by its number (a body
+    whose `Item` is anything but an object is not lifted, so a number there is always ours), and
+    only the key and index-key attributes become values (`WriteRequest::storedItem`; the owning shard parses the
+    text itself if its declaration names an attribute the coordinator's does not).
+    `DirectPutRouteStoresWhatTheGeneralRouteWould`, `MutatedItemsNeverStoreAnythingElse`.
+  - `Update::applyToText`, `Condition::matchesText`, `projectTextToWire` (`table_expr_text.cpp`):
+    SET (constants, attributes, `if_not_exists`, `+`/`-`) / ADD-a-number / REMOVE on attributes of
+    maps that exist; one attribute against scalars (comparisons, BETWEEN, IN, `begins_with`,
+    `contains`), `attribute_exists`, AND/OR/NOT; projections of top-level attributes.
+    `TextUpdatesStoreWhatTheParsedRouteWould`, `TextConditionsAgreeWithTheParsedRoute`,
+    `ProjectedTextAgreesWithTheParsedRoute`.
+  - At the protocol, `EveryRequestAnswersTheSameOnTheTextAndValueRoutes` runs one seeded workload
+    with the routes on and off and compares every response and both tables. The seams are
+    `HttpDynamoDbHandler::setDirectRoutes(false)` and `TableStore::setForceParse(true)`; the
+    counters `directPuts` / `textUpdates` / `textFilters` let a test prove a route was taken.
+  - Two properties of stored text every text route has to respect: a nested map with **one** member
+    named like a type marker is stored with an extra `$` (so a `$`-name is never looked up or
+    written, and a nested object with `$`-keys is never edited), and names are compared as bytes
+    (so a name the writer would escape is never handled).
+- **Numbers have shortcuts with a definition behind them**: `appendJsNumber` writes whole numbers
+  and short decimals from integer digits and must equal `appendJsNumberGeneral`
+  (`ShortNumbersAreWrittenAsTheGeneralWriterWritesThem`); the stored reader takes `m / 10^k` for
+  plain decimals of at most 15 digits and must equal `from_chars`
+  (`StoredNumbersAreReadAsTheGeneralReaderReadsThem`); `decimalAdd` adds whole numbers as doubles
+  (`WholeNumbersAddAsDecimalsDo`).
+- **Short tokens are read sixteen bytes at a time, inline** (`doc_short_simd.hpp`): names, numbers
+  and most strings are shorter than a dispatched SIMD call is worth. Callers check that sixteen
+  bytes are there.
+- **`TextOut` (`text_out.hpp`) leaves its string unspecified between `sync()`/`resume()` pairs.**
+  Code that appends to the string itself must be bracketed by them; a missing `resume()` silently
+  drops what was appended (the differential tests are what caught that).
+- **Raw string literals in tests**: an expression such as `attribute_exists(pk)"` ends an `R"(...)"`
+  literal early. Use `R"j(...)j"` for JSON that contains `)"`.
+
+Tests: `./test/timestar_docstore_test -c 2 --gtest_filter='Table*'`; the comparison suite needs a
+reference (`docker run -p 8011:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory
+-sharedDb`, then `TIMESTAR_DOCSTORE=1 DYNAMODB_LOCAL_URL=http://localhost:8011 npm test --
+dynamodb_api`; without the URL only the transport tests run).
+
+Measuring: `./test/benchmark/table_benchmark -c 1` reports, per operation, the latency, CPU time
+and allocations of one request at a time and requests per second with 64 in flight (which includes
+the WAL, flush and compaction work the requests cause); `--sync always|interval` picks the
+durability mode. `--profile FILE` samples the reactor thread's stack — `perf` and valgrind are
+often unavailable where this runs — and `test/benchmark/symbolize_profile.py <binary> FILE` prints
+self and inclusive time per section (`--lines FUNC`, `--callers FUNC`). `--serve PORT` serves the
+endpoint over HTTP instead, for `./test/benchmark/dynamodb_http_load` (plain sockets and threads:
+`--workload get|put|update|mix|query`), which is also how a real server's requests per second is
+measured.
+
 ## Data Storage
 
 The database creates shard directories (`shard_0`, `shard_1`, etc.) under the directory configured by the `[server] data_dir` key in `timestar.toml` (or the `TIMESTAR_DATA_DIR` environment variable). The path may be absolute or relative to the server's working directory and is created on startup if missing; the default is `"."`, i.e. the working directory (the build directory when started from there). Each shard directory contains:
 - `wal/` - Write-ahead log files
 - `tsm/` - TSM data files
 - `native_index/` - NativeIndex files (SSTable + WAL) for metadata and series lookup
+- `docstore/` - Document store files (SSTable + WAL), only when `[docstore] enabled = true`
 
 ## String Type Implementation
 
@@ -456,6 +738,8 @@ The TimeStar includes an HTTP server with a JSON-based write API for data ingest
 - `GET /subscriptions` - List active subscriptions
 - `PUT/GET/DELETE /retention` - Retention and downsampling policies
 - `POST /derived` - Derived queries, anomaly detection, forecasting
+- `/kv/...` and `/docdb/...` - Document store (only when enabled; see "Document Store")
+- `POST /dynamodb[/{ns}]` and `POST /` - DynamoDB protocol endpoint (only when the document store is enabled; see "Table Store")
 
 ### Testing
 

@@ -10,6 +10,9 @@
 - [Streaming API](api-streaming.md) - Real-time SSE subscriptions
 - [Retention API](api-retention.md) - Manage retention and downsampling policies
 - [Health API](api-health.md) - Server health check
+- [Keyed Tables API](api-kv.md) - Items by partition and sort key, with conditional writes (document store)
+- [Document Collections API](api-docdb.md) - JSON documents, queries, change feed, adaptive indexes (document store)
+- [DynamoDB Protocol Endpoint](api-dynamodb.md) - Tables, indexes, transactions and TTL for existing DynamoDB clients (document store)
 
 ## Query & Functions
 

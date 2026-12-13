@@ -1,5 +1,6 @@
 #include "shard_rebalancer.hpp"
 
+#include "docstore_reroute.hpp"
 #include "logger.hpp"
 #include "memory_store.hpp"
 #include "placement_table.hpp"
@@ -622,6 +623,19 @@ seastar::future<> ShardRebalancer::execute(unsigned newShardCount) {
     // Phase D: Copy per-shard NativeIndex directories
     engine_log.info("[REBALANCE] Phase D: Copying per-shard NativeIndex directories...");
     co_await seastar::async([this] { moveNativeIndex(); });
+
+    // Phase D2: Re-route the document store. Unlike the index it cannot be
+    // rebuilt from anything else, so every entry is copied to its new owner's
+    // staging directory. Nothing in the old layout is removed until cutover.
+    {
+        auto rerouted = co_await timestar::docstore::rerouteDocStore(
+            [this](unsigned s) { return shardDir(s) + "/docstore"; },
+            [this](unsigned s) { return shardDirNew(s) + "/docstore"; }, oldShardCount, newShardCount);
+        if (rerouted.sourceShards > 0) {
+            engine_log.info("[REBALANCE] Phase D2: Re-routed {} document-store entries ({} bytes) from {} shards",
+                            rerouted.entries, rerouted.bytes, rerouted.sourceShards);
+        }
+    }
 
     // Phase E: Atomic cutover
     engine_log.info("[REBALANCE] Phase E: Performing directory cutover...");

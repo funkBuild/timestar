@@ -13,6 +13,7 @@
 #include <seastar/core/fstream.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/temporary_buffer.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 #include <stdexcept>
 
 // Thread-local zstd contexts for SSTable block compress/decompress.
@@ -37,11 +38,6 @@ static ZSTD_DCtx* getSstDCtx() {
 namespace timestar::index {
 
 // --- SSTableReader static members ---
-thread_local seastar::semaphore* SSTableReader::blockReadSemaphore_ = nullptr;
-
-void SSTableReader::setBlockReadSemaphore(seastar::semaphore* sem) {
-    blockReadSemaphore_ = sem;
-}
 
 // --- SSTableReader destructor ---
 // The seastar::file is ref-counted; no explicit close needed here.
@@ -117,6 +113,7 @@ void SSTableWriter::add(std::string_view key, std::string_view value) {
     bloom_.addKey(key);
     currentBlock_.add(key, value);
     ++entryCount_;
+    bytesSinceFlush_ += key.size() + value.size();
 
     // Flush block to in-memory buffer when it exceeds the target size
     if (currentBlock_.currentSize() >= static_cast<size_t>(blockSize_)) {
@@ -125,7 +122,9 @@ void SSTableWriter::add(std::string_view key, std::string_view value) {
 }
 
 seastar::future<> SSTableWriter::flushPending() {
+    bytesSinceFlush_ = 0;
     co_await maybeStreamFlush();
+    co_await seastar::coroutine::maybe_yield();
 }
 
 void SSTableWriter::flushBlock() {
@@ -135,14 +134,17 @@ void SSTableWriter::flushBlock() {
     auto rawBlock = currentBlock_.finish();
 
     // Compress with zstd (level configured at create time: 1=fast for L0, 3=better for L1+)
-    size_t maxCompressed = ZSTD_compressBound(rawBlock.size());
-    std::string compressed(maxCompressed, '\0');
-    size_t compressedSize = ZSTD_compressCCtx(getSstCCtx(), compressed.data(), maxCompressed, rawBlock.data(),
-                                              rawBlock.size(), compressionLevel_);
+    static thread_local std::string tlSstCompBuf;
+    const size_t maxCompressed = ZSTD_compressBound(rawBlock.size());
+    if (tlSstCompBuf.size() < maxCompressed) {
+        tlSstCompBuf.resize_and_overwrite(maxCompressed, [maxCompressed](char*, size_t) { return maxCompressed; });
+    }
+    const size_t compressedSize = ZSTD_compressCCtx(getSstCCtx(), tlSstCompBuf.data(), maxCompressed, rawBlock.data(),
+                                                    rawBlock.size(), compressionLevel_);
     if (ZSTD_isError(compressedSize)) {
         throw std::runtime_error(std::string("SSTable zstd compression failed: ") + ZSTD_getErrorName(compressedSize));
     }
-    compressed.resize(compressedSize);
+    const std::string_view compressed(tlSstCompBuf.data(), compressedSize);
 
     // Prepend uncompressed size as fixed32 so reader can allocate decompression buffer
     char sizeBuf[4];
@@ -347,13 +349,15 @@ seastar::future<> SSTableWriter::abort() {
 
 // --- SSTableReader (Step 1: lazy block loading, Step 2: block cache) ---
 
-seastar::future<std::unique_ptr<SSTableReader>> SSTableReader::open(std::string filename, BlockCache* cache) {
+seastar::future<std::unique_ptr<SSTableReader>> SSTableReader::open(std::string filename, BlockCache* cache,
+                                                                    seastar::semaphore* blockReadSemaphore) {
     // Cannot use std::make_unique here: SSTableReader() constructor is private
     // (factory pattern — callers must use SSTableReader::open()).
     auto reader = std::unique_ptr<SSTableReader>(new SSTableReader());
     reader->filename_ = filename;
     reader->blockCache_ = cache;
     reader->cacheId_ = cache ? BlockCache::nextCacheId() : 0;
+    reader->blockReadSemaphore_ = blockReadSemaphore;
 
     auto file = co_await seastar::open_file_dma(filename, seastar::open_flags::ro);
 
@@ -641,52 +645,97 @@ size_t SSTableReader::findBlock(std::string_view key) const {
 
 seastar::future<seastar::lw_shared_ptr<const std::string>> SSTableReader::getDecompressedBlock(size_t idx) {
     if (blockCache_) {
-        auto cached = blockCache_->get(cacheId_, idx);
-        if (cached)
-            co_return cached;
-        auto block = co_await decompressBlock(idx);
+        if (auto cached = blockCache_->get(cacheId_, idx)) {
+            return seastar::make_ready_future<seastar::lw_shared_ptr<const std::string>>(std::move(cached));
+        }
+    }
+    return getDecompressedBlockSlow(idx);
+}
+
+seastar::future<seastar::lw_shared_ptr<const std::string>> SSTableReader::getDecompressedBlockSlow(size_t idx) {
+    auto block = co_await decompressBlock(idx);
+    if (blockCache_) {
         co_return blockCache_->put(cacheId_, idx, std::move(block));
     }
-    co_return seastar::make_lw_shared<const std::string>(co_await decompressBlock(idx));
+    co_return seastar::make_lw_shared<const std::string>(std::move(block));
 }
 
 seastar::future<std::optional<std::string>> SSTableReader::get(std::string_view key) {
     return get(key, XXH3_64bits(key.data(), key.size()));
 }
 
-seastar::future<std::optional<std::string>> SSTableReader::get(std::string_view key, uint64_t keyHash) {
+bool SSTableReader::tryGetCachedView(std::string_view key, uint64_t keyHash, std::string_view& out, bool& found,
+                                     size_t& missBlockIndex) const {
+    found = false;
     if (index_.empty()) {
-        co_return std::nullopt;
+        return true;
     }
 
     // Key-range check: skip the bloom probe and block read entirely when the
     // key falls outside [minKey, maxKey]. maxKey is populated at open().
     if (key < metadata_.minKey || (!metadata_.maxKey.empty() && key > metadata_.maxKey)) {
-        co_return std::nullopt;
+        return true;
     }
 
     // Bloom filter check
     if (!bloom_.mayContainHash(keyHash)) {
-        co_return std::nullopt;
+        return true;
     }
 
     // Binary search index to find the right data block.
-    size_t lo = findBlock(key);
+    const size_t lo = findBlock(key);
+    if (!blockCache_) {
+        missBlockIndex = lo;
+        return false;
+    }
+    const std::string* blockDataPtr = blockCache_->getPtr(cacheId_, lo);
+    if (!blockDataPtr) {
+        missBlockIndex = lo;
+        return false;
+    }
+    BlockReader blockReader(*blockDataPtr);
+    if (!blockReader.valid()) {
+        return true;
+    }
+    if (blockReader.findExact(key, out)) {
+        found = true;
+    }
+    return true;
+}
 
-    // Step 1: Decompress block on demand (Step 2: via block cache if available)
-    auto blockDataPtr = co_await getDecompressedBlock(lo);
+bool SSTableReader::tryGetCached(std::string_view key, uint64_t keyHash, std::optional<std::string>& out,
+                                 size_t& missBlockIndex) const {
+    std::string_view val;
+    bool found = false;
+    if (!tryGetCachedView(key, keyHash, val, found, missBlockIndex)) {
+        return false;
+    }
+    if (found) {
+        out.emplace(val);
+    }
+    return true;
+}
+
+seastar::future<std::optional<std::string>> SSTableReader::getFromBlockSlow(std::string_view key, size_t blockIndex) {
+    auto blockDataPtr = co_await getDecompressedBlockSlow(blockIndex);
     BlockReader blockReader(*blockDataPtr);
     if (!blockReader.valid()) {
         co_return std::nullopt;
     }
-
-    auto it = blockReader.newIterator();
-    it.seek(key);
-    if (it.valid() && it.key() == key) {
-        co_return std::string(it.value());
+    std::string_view val;
+    if (blockReader.findExact(key, val)) {
+        co_return std::string(val);
     }
-
     co_return std::nullopt;
+}
+
+seastar::future<std::optional<std::string>> SSTableReader::get(std::string_view key, uint64_t keyHash) {
+    std::optional<std::string> out;
+    size_t missBlock = 0;
+    if (tryGetCached(key, keyHash, out, missBlock)) {
+        return seastar::make_ready_future<std::optional<std::string>>(std::move(out));
+    }
+    return getFromBlockSlow(key, missBlock);
 }
 
 seastar::future<> SSTableReader::close() {
@@ -705,38 +754,65 @@ seastar::future<> SSTableReader::close() {
 
 SSTableReader::Iterator::Iterator(SSTableReader* reader) : reader_(reader) {}
 
-seastar::future<> SSTableReader::Iterator::loadBlock(size_t idx) {
+bool SSTableReader::Iterator::tryLoadBlockCached(size_t idx) {
     if (idx >= reader_->index_.size()) {
         valid_ = false;
-        co_return;
+        return true;
+    }
+    if (!reader_->blockCache_) {
+        return false;
+    }
+    auto cached = reader_->blockCache_->get(reader_->cacheId_, idx);
+    if (!cached) {
+        return false;
     }
     blockIndex_ = idx;
-    blockDataPtr_ = co_await reader_->getDecompressedBlock(idx);
-    blockReader_ = std::make_unique<BlockReader>(*blockDataPtr_);
-    if (!blockReader_->valid()) {
+    blockDataPtr_ = std::move(cached);
+    blockReader_ = BlockReader(*blockDataPtr_);
+    if (!blockReader_.valid()) {
+        valid_ = false;
+        return true;
+    }
+    blockIter_ = blockReader_.newIterator();
+    return true;
+}
+
+seastar::future<> SSTableReader::Iterator::loadBlock(size_t idx) {
+    if (tryLoadBlockCached(idx)) {
+        return seastar::make_ready_future<>();
+    }
+    return loadBlockSlow(idx);
+}
+
+seastar::future<> SSTableReader::Iterator::loadBlockSlow(size_t idx) {
+    blockIndex_ = idx;
+    blockDataPtr_ = co_await reader_->getDecompressedBlockSlow(idx);
+    blockReader_ = BlockReader(*blockDataPtr_);
+    if (!blockReader_.valid()) {
         valid_ = false;
         co_return;
     }
-    blockIter_ = blockReader_->newIterator();
-}
-
-void SSTableReader::Iterator::updateFromBlockIter() {
-    if (blockIter_.valid()) {
-        key_.assign(blockIter_.key().data(), blockIter_.key().size());
-        value_ = blockIter_.value();
-        valid_ = true;
-    } else {
-        valid_ = false;
-    }
+    blockIter_ = blockReader_.newIterator();
 }
 
 seastar::future<> SSTableReader::Iterator::seekToFirst() {
     if (reader_->index_.empty()) {
         valid_ = false;
-        co_return;
+        return seastar::make_ready_future<>();
     }
-    co_await loadBlock(0);
-    if (blockReader_ && blockReader_->valid()) {
+    if (tryLoadBlockCached(0)) {
+        if (blockReader_.valid()) {
+            blockIter_.seekToFirst();
+            updateFromBlockIter();
+        }
+        return seastar::make_ready_future<>();
+    }
+    return seekToFirstSlow();
+}
+
+seastar::future<> SSTableReader::Iterator::seekToFirstSlow() {
+    co_await loadBlockSlow(0);
+    if (blockReader_.valid()) {
         blockIter_.seekToFirst();
         updateFromBlockIter();
     }
@@ -745,14 +821,44 @@ seastar::future<> SSTableReader::Iterator::seekToFirst() {
 seastar::future<> SSTableReader::Iterator::seek(std::string_view target) {
     if (reader_->index_.empty()) {
         valid_ = false;
-        co_return;
+        return seastar::make_ready_future<>();
     }
 
     // Binary search for the right block
-    size_t lo = reader_->findBlock(target);
+    const size_t lo = reader_->findBlock(target);
+    if (tryLoadBlockCached(lo)) {
+        if (!blockReader_.valid()) {
+            valid_ = false;
+            return seastar::make_ready_future<>();
+        }
+        blockIter_.seek(target);
+        updateFromBlockIter();
+        if (!valid_ && lo + 1 < reader_->index_.size()) {
+            if (tryLoadBlockCached(lo + 1)) {
+                if (blockReader_.valid()) {
+                    blockIter_.seekToFirst();
+                    updateFromBlockIter();
+                }
+                return seastar::make_ready_future<>();
+            }
+            return loadNextBlockFirstSlow(lo + 1);
+        }
+        return seastar::make_ready_future<>();
+    }
+    return seekSlow(target, lo);
+}
 
-    co_await loadBlock(lo);
-    if (!blockReader_ || !blockReader_->valid()) {
+seastar::future<> SSTableReader::Iterator::loadNextBlockFirstSlow(size_t idx) {
+    co_await loadBlockSlow(idx);
+    if (blockReader_.valid()) {
+        blockIter_.seekToFirst();
+        updateFromBlockIter();
+    }
+}
+
+seastar::future<> SSTableReader::Iterator::seekSlow(std::string_view target, size_t lo) {
+    co_await loadBlockSlow(lo);
+    if (!blockReader_.valid()) {
         valid_ = false;
         co_return;
     }
@@ -762,7 +868,7 @@ seastar::future<> SSTableReader::Iterator::seek(std::string_view target) {
     // If not found in this block, try the next block
     if (!valid_ && lo + 1 < reader_->index_.size()) {
         co_await loadBlock(lo + 1);
-        if (blockReader_ && blockReader_->valid()) {
+        if (blockReader_.valid()) {
             blockIter_.seekToFirst();
             updateFromBlockIter();
         }
@@ -770,24 +876,218 @@ seastar::future<> SSTableReader::Iterator::seek(std::string_view target) {
 }
 
 seastar::future<> SSTableReader::Iterator::next() {
-    if (!valid_)
-        co_return;
+    if (!valid_) {
+        return seastar::make_ready_future<>();
+    }
 
     blockIter_.next();
     updateFromBlockIter();
 
     // If current block exhausted, move to next block
     if (!valid_ && blockIndex_ + 1 < reader_->index_.size()) {
-        co_await loadBlock(blockIndex_ + 1);
-        if (blockReader_ && blockReader_->valid()) {
-            blockIter_.seekToFirst();
-            updateFromBlockIter();
+        if (tryLoadBlockCached(blockIndex_ + 1)) {
+            if (blockReader_.valid()) {
+                blockIter_.seekToFirst();
+                updateFromBlockIter();
+            }
+            return seastar::make_ready_future<>();
         }
+        return nextSlow();
+    }
+    return seastar::make_ready_future<>();
+}
+
+seastar::future<> SSTableReader::Iterator::nextSlow() {
+    co_await loadBlockSlow(blockIndex_ + 1);
+    if (blockReader_.valid()) {
+        blockIter_.seekToFirst();
+        updateFromBlockIter();
     }
 }
 
 std::unique_ptr<SSTableReader::Iterator> SSTableReader::newIterator() {
     return std::make_unique<Iterator>(this);
+}
+
+SSTableReader::ReverseIterator::ReverseIterator(SSTableReader* reader) : reader_(reader) {}
+
+bool SSTableReader::ReverseIterator::tryLoadBlockCached(size_t idx) {
+    if (!reader_->blockCache_) {
+        return false;
+    }
+    auto cached = reader_->blockCache_->get(reader_->cacheId_, idx);
+    if (!cached) {
+        return false;
+    }
+    blockIndex_ = idx;
+    keyArena_.clear();
+    overflowEntries_.clear();
+    pos_ = 0;
+    blockDataPtr_ = std::move(cached);
+    blockReader_ = BlockReader(*blockDataPtr_);
+    region_ = blockReader_.valid() ? blockReader_.restartCount() : 0;
+    return true;
+}
+
+seastar::future<> SSTableReader::ReverseIterator::loadBlock(size_t idx) {
+    if (tryLoadBlockCached(idx)) {
+        return seastar::make_ready_future<>();
+    }
+    return loadBlockSlow(idx);
+}
+
+seastar::future<> SSTableReader::ReverseIterator::loadBlockSlow(size_t idx) {
+    blockIndex_ = idx;
+    keyArena_.clear();
+    overflowEntries_.clear();
+    pos_ = 0;
+    region_ = 0;
+    blockReader_ = BlockReader();
+    blockDataPtr_ = co_await reader_->getDecompressedBlock(idx);
+    blockReader_ = BlockReader(*blockDataPtr_);
+    region_ = blockReader_.valid() ? blockReader_.restartCount() : 0;
+}
+
+void SSTableReader::ReverseIterator::decodeRegion(size_t region, std::string_view bound) {
+    region_ = region;
+    keyArena_.clear();
+    if (keyArena_.capacity() < 512) {
+        keyArena_.reserve(512);
+    }
+    overflowEntries_.clear();
+    size_t n = 0;
+    blockReader_.forEachInRegionUntil(region, [&](std::string_view key, std::string_view value) {
+        if (!bound.empty() && key >= bound) {
+            return false;
+        }
+        const uint32_t off = static_cast<uint32_t>(keyArena_.size());
+        keyArena_.append(key);
+        const RegionEntry entry{off, static_cast<uint32_t>(key.size()), value};
+        if (n < kInlineEntries) {
+            inlineEntries_[n] = entry;
+        } else {
+            overflowEntries_.push_back(entry);
+        }
+        ++n;
+        return true;
+    });
+    pos_ = n;
+}
+
+seastar::future<bool> SSTableReader::ReverseIterator::previousRegion() {
+    while (true) {
+        while (region_ > 0) {
+            decodeRegion(region_ - 1);
+            if (pos_ > 0) {
+                return seastar::make_ready_future<bool>(true);
+            }
+        }
+        if (blockIndex_ == 0) {
+            return seastar::make_ready_future<bool>(false);
+        }
+        if (!tryLoadBlockCached(blockIndex_ - 1)) {
+            return previousRegionSlow();
+        }
+    }
+}
+
+seastar::future<bool> SSTableReader::ReverseIterator::previousRegionSlow() {
+    while (true) {
+        co_await loadBlockSlow(blockIndex_ - 1);
+        while (region_ > 0) {
+            decodeRegion(region_ - 1);
+            if (pos_ > 0) {
+                co_return true;
+            }
+        }
+        if (blockIndex_ == 0) {
+            co_return false;
+        }
+    }
+}
+
+seastar::future<> SSTableReader::ReverseIterator::seekBefore(std::string_view bound) {
+    valid_ = false;
+    if (reader_->index_.empty()) {
+        return seastar::make_ready_future<>();
+    }
+    // findBlock gives the last block whose first key is <= bound: the only
+    // block that can hold keys just below it. If none of its keys are below
+    // the bound, the answer is the last key of the block before.
+    const size_t targetBlock = bound.empty() ? reader_->index_.size() - 1 : reader_->findBlock(bound);
+    if (tryLoadBlockCached(targetBlock)) {
+        if (!bound.empty() && region_ > 0) {
+            region_ = blockReader_.restartsBelow(bound);
+            if (region_ > 0) {
+                decodeRegion(region_ - 1, bound);
+            }
+        }
+        if (pos_ > 0) {
+            valid_ = true;
+            return seastar::make_ready_future<>();
+        }
+        auto fut = previousRegion();
+        if (fut.available() && !fut.failed()) {
+            valid_ = fut.get();
+            return seastar::make_ready_future<>();
+        }
+        return fut.then([this](bool found) { valid_ = found; });
+    }
+    return seekBeforeSlow(bound, targetBlock);
+}
+
+seastar::future<> SSTableReader::ReverseIterator::seekBeforeSlow(std::string_view bound, size_t targetBlock) {
+    co_await loadBlockSlow(targetBlock);
+    if (!bound.empty() && region_ > 0) {
+        // The regions from the first restart key >= bound on hold nothing below it.
+        region_ = blockReader_.restartsBelow(bound);
+        if (region_ > 0) {
+            decodeRegion(region_ - 1, bound);
+        }
+    }
+    valid_ = pos_ > 0 || co_await previousRegion();
+}
+
+bool SSTableReader::ReverseIterator::tryPrev() {
+    if (!valid_) {
+        return true;
+    }
+    if (--pos_ > 0) {
+        return true;
+    }
+    while (true) {
+        while (region_ > 0) {
+            decodeRegion(region_ - 1);
+            if (pos_ > 0) {
+                return true;
+            }
+        }
+        if (blockIndex_ == 0) {
+            valid_ = false;
+            return true;
+        }
+        if (!tryLoadBlockCached(blockIndex_ - 1)) {
+            // Caller will invoke prev() which sees pos_ == 0 and enters previousRegionSlow().
+            pos_ = 1;  // prev() decrements pos_ back to 0 before calling previousRegion().
+            return false;
+        }
+    }
+}
+
+seastar::future<> SSTableReader::ReverseIterator::prev() {
+    if (!valid_ || --pos_ > 0) {
+        return seastar::make_ready_future<>();
+    }
+    auto fut = previousRegion();
+    if (fut.available() && !fut.failed()) {
+        valid_ = fut.get();
+        return seastar::make_ready_future<>();
+    }
+    return fut.then([this](bool found) { valid_ = found; });
+}
+
+std::unique_ptr<SSTableReader::ReverseIterator> SSTableReader::newReverseIterator() {
+    return std::make_unique<ReverseIterator>(this);
 }
 
 }  // namespace timestar::index

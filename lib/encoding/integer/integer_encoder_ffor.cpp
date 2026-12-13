@@ -214,7 +214,8 @@ void encodeBlock(const uint64_t* values, size_t count, AlignedBuffer& buf, uint6
 
     // 2. Build per-value bit-width histogram (relative to min)
     //    bw_hist[k] = count of values whose (value - min_val) needs exactly k bits.
-    std::array<uint32_t, 65> bw_hist{};
+    //    kBlockSize == 1024 <= UINT16_MAX, so uint16_t halves stack/zeroing footprint.
+    std::array<uint16_t, 65> bw_hist{};
     for (size_t i = 0; i < count; ++i) {
         uint64_t delta = values[i] - min_val;
         // std::countl_zero is defined for 0 (returns 64), avoiding a branch.
@@ -225,10 +226,10 @@ void encodeBlock(const uint64_t* values, size_t count, AlignedBuffer& buf, uint6
     // 3. Suffix sum: suffix[k] = number of values needing > k bits.
     //    A value needing k bits fits in a field of width w iff w >= k.
     //    So exceptions for candidate width `cand` = suffix[cand].
-    std::array<uint32_t, 65> suffix{};
+    std::array<uint16_t, 65> suffix{};
     suffix[64] = 0;  // no value needs > 64 bits
     for (int k = 63; k >= 0; --k) {
-        suffix[k] = suffix[k + 1] + bw_hist[k + 1];
+        suffix[k] = static_cast<uint16_t>(suffix[k + 1] + bw_hist[k + 1]);
     }
 
     // 4. Find the bit-width that minimizes total encoded size

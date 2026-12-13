@@ -30,112 +30,9 @@
 // Use short namespace alias for key encoding
 namespace ke = timestar::index::keys;
 
-// Tombstone sentinel: a single null byte distinguishes SSTable tombstones from
-// legitimate empty-value marker entries (e.g. MEASUREMENT_SERIES).
-static constexpr std::string_view SSTABLE_TOMBSTONE{"\0", 1};
-
-static bool isSstableTombstone(std::string_view value) {
-    return value.size() == 1 && value[0] == '\0';
-}
-
 static seastar::logger native_index_log("timestar.native_index");
 
 namespace timestar::index {
-
-// Computes the exclusive upper bound for all keys starting with `prefix`:
-// the prefix with its last byte incremented (trailing 0xFF bytes are dropped
-// first). Returns an empty string when the bound is unbounded (empty or
-// all-0xFF prefix). Computed once per scan and reused across all SSTables.
-static std::string nextPrefixBound(std::string_view prefix) {
-    std::string next(prefix);
-    while (!next.empty() && static_cast<unsigned char>(next.back()) == 0xFF) {
-        next.pop_back();
-    }
-    if (!next.empty()) {
-        next.back() = static_cast<char>(static_cast<unsigned char>(next.back()) + 1);
-    }
-    return next;
-}
-
-// Returns true if an SSTable whose keys span [minKey, maxKey] may contain a
-// key starting with `prefix`. Used to skip non-intersecting SSTables in
-// prefix scans. maxKey is populated by SSTableReader::open(); an empty maxKey
-// means the range is unknown and the file cannot be pruned.
-// nextPrefix is the precomputed nextPrefixBound(prefix) (empty = unbounded).
-static bool rangeMayContainPrefix(const SSTableMetadata& meta, std::string_view prefix, std::string_view nextPrefix) {
-    if (prefix.empty() || meta.maxKey.empty()) {
-        return true;
-    }
-    // The smallest possible key with this prefix is the prefix itself:
-    // if even that is past maxKey, nothing in the file can match.
-    if (prefix > meta.maxKey) {
-        return false;
-    }
-    if (nextPrefix.empty()) {
-        return true;
-    }
-    return nextPrefix > meta.minKey;  // skip when nextPrefix <= minKey (file entirely above range)
-}
-
-// ============================================================================
-// Iterator adapters for MergeIterator (used by kvPrefixScan)
-// ============================================================================
-
-// Wraps MemTable::Iterator (synchronous) as IteratorSource.
-// Owns the MemTable via shared_ptr: scans suspend on SSTable block reads, and
-// the background flush destroys immutableMemtable_ when it completes — without
-// ownership the map (and this iterator) would dangle mid-scan.
-class MemTableIteratorSource : public IteratorSource {
-public:
-    explicit MemTableIteratorSource(std::shared_ptr<const MemTable> mt, int priority)
-        : owner_(std::move(mt)), iter_(owner_->newIterator()), priority_(priority) {}
-
-    seastar::future<> seek(std::string_view target) override {
-        iter_.seek(target);
-        return seastar::make_ready_future<>();
-    }
-    seastar::future<> seekToFirst() override {
-        iter_.seekToFirst();
-        return seastar::make_ready_future<>();
-    }
-    seastar::future<> next() override {
-        iter_.next();
-        return seastar::make_ready_future<>();
-    }
-
-    bool valid() const override { return iter_.valid(); }
-    std::string_view key() const override { return iter_.key(); }
-    std::string_view value() const override { return iter_.value(); }
-    bool isTombstone() const override { return iter_.isTombstone(); }
-    int priority() const override { return priority_; }
-
-private:
-    std::shared_ptr<const MemTable> owner_;
-    MemTable::Iterator iter_;
-    int priority_;
-};
-
-// Non-owning SSTable iterator source — borrows reader, doesn't own it.
-// (Unlike compaction.cpp's SSTableIteratorSource which takes ownership.)
-class SSTableBorrowedIteratorSource : public IteratorSource {
-public:
-    SSTableBorrowedIteratorSource(SSTableReader* reader, int priority)
-        : iter_(reader->newIterator()), priority_(priority) {}
-
-    seastar::future<> seek(std::string_view target) override { co_await iter_->seek(target); }
-    seastar::future<> seekToFirst() override { co_await iter_->seekToFirst(); }
-    seastar::future<> next() override { co_await iter_->next(); }
-
-    bool valid() const override { return iter_->valid(); }
-    std::string_view key() const override { return iter_->key(); }
-    std::string_view value() const override { return iter_->value(); }
-    bool isTombstone() const override { return isSstableTombstone(value()); }
-    int priority() const override { return priority_; }
-
-private:
-    std::unique_ptr<SSTableReader::Iterator> iter_;
-    int priority_;
-};
 
 // ============================================================================
 // Constructor / Destructor
@@ -143,26 +40,16 @@ private:
 
 NativeIndex::NativeIndex(int shardId)
     : shardId_(shardId),
-      blockCache_(timestar::config().index.block_cache_bytes / std::max(1u, timestar::shardCount())),
+      store_(timestar::config().index.block_cache_bytes / std::max(1u, timestar::shardCount())),
       seriesMetadataCache_(timestar::config().index.metadata_cache_bytes / std::max(1u, timestar::shardCount())),
       discoveryCache_(timestar::config().index.discovery_cache_bytes / std::max(1u, timestar::shardCount())) {}
 
 NativeIndex::~NativeIndex() {
-    // Stop the periodic WAL sync and day-bitmap flush from firing after
-    // destruction (close() also cancels them; this covers
-    // destruction-without-close paths).
-    walSyncTimer_.cancel();
+    // Stop the day-bitmap flush from firing after destruction (close() also
+    // cancels it; this covers destruction-without-close paths). store_'s own
+    // destructor stops its WAL sync timer and refuses to die under an
+    // in-flight flush.
     dayBitmapFlushTimer_.cancel();
-
-    // Guard against destroying the index while a background flush is still in flight.
-    // The caller must co_await close() (which calls waitForFlush()) before destruction.
-    // This check must fire in release builds too — the background coroutine holds a raw
-    // `this` pointer that would dangle if we proceed with destruction.
-    if (flushFuture_.has_value() && !flushFuture_->available()) {
-        ::native_index_log.error("NativeIndex destroyed with in-flight flush on shard {} — aborting to prevent UB",
-                                 shardId_);
-        std::abort();
-    }
 }
 
 // ============================================================================
@@ -198,57 +85,26 @@ seastar::future<> NativeIndex::open() {
     // Note: std::filesystem::absolute() depends on the process CWD at call time.
     // This is fine because open() is called during startup before any CWD change.
     indexPath_ = std::filesystem::absolute(timestar::shardDataPath(shardId_) + "/native_index").string();
-    co_await seastar::async([this] { std::filesystem::create_directories(indexPath_); });
 
-    // Open manifest
-    manifest_ = std::make_unique<Manifest>(co_await Manifest::open(indexPath_));
-
-    // Open WAL and replay into MemTable
-    memtable_ = std::make_shared<MemTable>();
-    wal_ = std::make_unique<IndexWAL>(co_await IndexWAL::open(indexPath_ + "/wal"));
-    auto replayed = co_await wal_->replay(*memtable_);
-    if (replayed > 0) {
-        ::native_index_log.info("Replayed {} WAL records into MemTable", replayed);
+    // Bring up the LSM store: replays the WAL, opens SSTables, makes replayed
+    // records durable before the WAL can be reused, arms the periodic sync.
+    {
+        LsmOptions opts;
+        opts.directory = indexPath_;
+        opts.name = "index";
+        opts.shardId = shardId_;
+        opts.writeBufferSize = [] { return static_cast<size_t>(timestar::config().index.write_buffer_size); };
+        opts.blockSize = [] { return static_cast<int>(timestar::config().index.block_size); };
+        opts.bloomBitsPerKey = [] { return static_cast<int>(timestar::config().index.bloom_filter_bits); };
+        opts.compaction.blockSize = timestar::config().index.block_size;
+        opts.compaction.bloomBitsPerKey = timestar::config().index.bloom_filter_bits;
+        opts.compaction.rateLimitMBps = timestar::config().index.compaction_rate_limit_mbps;
+        opts.walSyncInterval = kWalSyncInterval;
+        // Dirty bitmap / day-bitmap / HLL / bloom caches ride in the memtable
+        // that is about to freeze.
+        store_.setPreFlushHook([this] { return stageDirtyCachesBeforeFlush(); });
+        co_await store_.open(std::move(opts));
     }
-
-    // Open SSTable readers
-    co_await refreshSSTables();
-
-    // Configure per-shard concurrency limiter for SSTable block reads
-    SSTableReader::setBlockReadSemaphore(&blockReadSemaphore_);
-
-    // Create compaction engine
-    CompactionConfig compCfg;
-    compCfg.blockSize = timestar::config().index.block_size;
-    compCfg.bloomBitsPerKey = timestar::config().index.bloom_filter_bits;
-    compCfg.rateLimitMBps = timestar::config().index.compaction_rate_limit_mbps;
-    compaction_ = std::make_unique<CompactionEngine>(indexPath_, *manifest_, compCfg);
-
-    // Durability: replayed WAL records exist only in the volatile memtable at
-    // this point. Make them durable in an SSTable BEFORE the current WAL can
-    // be truncated (first append) or the older generations deleted — a crash
-    // after either would otherwise lose everything just replayed.
-    // flushMemTable() also rotates to a fresh WAL generation and deletes the
-    // consumed one once the SSTable is durable.
-    if (!memtable_->empty()) {
-        co_await flushMemTable();
-        ::native_index_log.info("Recovered MemTable flushed to SSTable before WAL reuse");
-    }
-    co_await wal_->purgeReplayedFiles();
-
-    // Bound the WAL buffering loss window: append() only buffers in user space,
-    // so periodically sync (flush + fsync) when there is unpersisted data.
-    walSyncTimer_.set_callback([this] {
-        if (walSyncGate_.is_closed()) {
-            return;
-        }
-        (void)seastar::with_gate(walSyncGate_, [this] {
-            return wal_->sync();
-        }).handle_exception([](std::exception_ptr ep) {
-            ::native_index_log.warn("Background WAL sync failed: {}", ep);
-        });
-    });
-    walSyncTimer_.arm_periodic(kWalSyncInterval);
 
     // Did the previous session shut down cleanly? Read BEFORE the marker is
     // cleared, and cleared immediately so that a crash from this point on is
@@ -265,7 +121,7 @@ seastar::future<> NativeIndex::open() {
             // A crash after open() must never resurrect the old marker.
             // kvDelete only buffers its WAL record; the transition must be
             // durable BEFORE Engine can accept another data write.
-            co_await wal_->sync();
+            co_await store_.syncDurable();
         }
     }
 
@@ -350,6 +206,9 @@ seastar::future<> NativeIndex::open() {
     // from data bounds and disables day pruning outside verified coverage.
     {
         auto wmVal = co_await kvGet(ke::encodePostingsWatermarkKey());
+        postingsWatermarkKnown_ = true;
+        postingsWatermarkCached_ =
+            wmVal.has_value() ? std::optional<uint32_t>(ke::decodeLocalId(*wmVal)) : std::nullopt;
         const std::string generationKey(1, static_cast<char>(POSTINGS_REPAIR_GENERATION));
         auto generation = co_await kvGet(generationKey);
         const bool repairAll = !generation || *generation != "1";
@@ -378,7 +237,7 @@ seastar::future<> NativeIndex::open() {
             dirtyMeasurementBlooms_.insert(meta->measurement);
             ++repaired;
             if (bitmapCacheDirtyKeys_.size() >= 4096) {
-                auto units = co_await seastar::get_units(flushMutex_, 1);
+                auto units = co_await seastar::get_units(store_.flushMutex(), 1);
                 co_await flushDirtyCachesToMemtable();
                 trimBitmapCache();
             }
@@ -386,11 +245,11 @@ seastar::future<> NativeIndex::open() {
         postingsRepairInProgress_ = false;
         if (repairAll) {
             {
-                auto units = co_await seastar::get_units(flushMutex_, 1);
+                auto units = co_await seastar::get_units(store_.flushMutex(), 1);
                 co_await flushDirtyCachesToMemtable();
             }
             co_await kvPut(generationKey, "1");
-            co_await wal_->sync();
+            co_await store_.syncDurable();
         }
         if (repaired > 0) {
             ::native_index_log.info("Repaired postings for {} series in crash window [{}, {})", repaired, watermark,
@@ -424,30 +283,28 @@ seastar::future<> NativeIndex::open() {
     }
 
     ::native_index_log.info("NativeIndex opened at: {} ({} SSTables, {} MemTable entries, {} local IDs)", indexPath_,
-                            manifest_->files().size(), memtable_->size(), localIdMap_.size());
+                            store_.sstableCount(), store_.memtableEntries(), localIdMap_.size());
 }
 
 seastar::future<> NativeIndex::close() {
     // Stop the periodic WAL sync and drain any in-flight sync before touching
-    // the WAL below (wal_->close() flushes everything anyway).
-    walSyncTimer_.cancel();
+    // the WAL below (closing the store's files flushes everything anyway).
+    store_.cancelSyncTimer();
     dayBitmapFlushTimer_.cancel();
     if (!dayBitmapFlushGate_.is_closed()) {
         co_await dayBitmapFlushGate_.close();
     }
-    if (!walSyncGate_.is_closed()) {
-        co_await walSyncGate_.close();
-    }
+    co_await store_.closeSyncGate();
 
     // Wait for any in-flight background flush, then flush remaining data.
     // Unconditional: flushMemTable() persists the dirty bitmap/day-bitmap/HLL/
-    // bloom caches BEFORE it checks whether the memtable is empty, and returns
-    // early when it is. Gating on the memtable alone dropped a pending bloom
-    // rebuild (and any other dirty cache) on every clean shutdown that happened
-    // to have no new index entries.
+    // bloom caches (via the pre-flush hook) BEFORE it checks whether the
+    // memtable is empty, and returns early when it is. Gating on the memtable
+    // alone dropped a pending bloom rebuild (and any other dirty cache) on
+    // every clean shutdown that happened to have no new index entries.
     bool flushedCleanly = true;
     try {
-        if (memtable_) {
+        if (store_.isOpen()) {
             co_await flushMemTable();
         }
         flushedCleanly = bitmapCacheDirtyKeys_.empty() && dayBitmapCacheDirtyKeys_.empty();
@@ -469,405 +326,23 @@ seastar::future<> NativeIndex::close() {
         }
     }
 
-    // Close all SSTable readers (Step 4: map-keyed)
-    for (auto& [fileNum, reader] : sstableReaders_) {
-        co_await reader->close();
-    }
-    sstableReaders_.clear();
-
-    // Force-close any deferred readers (no scans can be in flight at shutdown)
-    co_await drainPendingCloseReaders(true);
-
-    if (wal_)
-        co_await wal_->close();
-    if (manifest_) {
-        co_await manifest_->writeSnapshot();
-        co_await manifest_->close();
-    }
-
-    // Clear the per-shard semaphore pointer so stale references don't dangle
-    // after this NativeIndex (which owns the semaphore) is destroyed.
-    SSTableReader::setBlockReadSemaphore(nullptr);
+    // SSTable readers, WAL, manifest snapshot.
+    postingsWatermarkKnown_ = false;
+    postingsWatermarkCached_.reset();
+    co_await store_.closeFiles();
 
     ::native_index_log.info("NativeIndex closed on shard {}", shardId_);
 }
 
 // ============================================================================
-// Low-level KV operations
+// Pre-flush hook
 // ============================================================================
 
-std::string NativeIndex::sstFilename(uint64_t fileNumber) {
-    return std::format("{}/idx_{:06}.sst", indexPath_, fileNumber);
-}
-
-// Step 4: Incremental SSTable refresh — only opens new files and closes removed ones.
-// Existing readers (with warm block caches) are preserved.
-seastar::future<> NativeIndex::refreshSSTables() {
-    // Snapshot the manifest file list: the open loop below suspends on DMA
-    // I/O, and a concurrent manifest mutation could reallocate files_ under a
-    // live range-for reference.
-    auto manifestFileList = manifest_->files();
-
-    // Build set of file numbers currently in the manifest
-    std::set<uint64_t> manifestFiles;
-    for (const auto& fileMeta : manifestFileList) {
-        manifestFiles.insert(fileMeta.fileNumber);
-    }
-
-    // Remove readers for files no longer in the manifest. Do NOT close them
-    // eagerly: in-flight scans snapshot the shared_ptr, which protects the
-    // object but not the fd — closing here would break a suspended scan's next
-    // block read. Defer the close until the last external reference is gone.
-    for (auto it = sstableReaders_.begin(); it != sstableReaders_.end();) {
-        if (manifestFiles.find(it->first) == manifestFiles.end()) {
-            pendingCloseReaders_.push_back(std::move(it->second));
-            it = sstableReaders_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // Open readers for new files not yet in the reader map
-    for (const auto& fileMeta : manifestFileList) {
-        if (sstableReaders_.find(fileMeta.fileNumber) != sstableReaders_.end()) {
-            continue;  // Already open
-        }
-        auto path = sstFilename(fileMeta.fileNumber);
-        if (co_await seastar::file_exists(path)) {
-            // SSTableReader::open returns unique_ptr; convert to shared_ptr for lifetime safety
-            auto reader = co_await SSTableReader::open(path, &blockCache_);
-            sstableReaders_[fileMeta.fileNumber] = std::shared_ptr<SSTableReader>(std::move(reader));
-        } else {
-            // Crash edge: the manifest references a file that is missing on
-            // disk. Skip it so startup can proceed, but say so LOUDLY — any
-            // keys whose newest version lived only in this file are lost.
-            ::native_index_log.error(
-                "Manifest lists SSTable file {} ({}) but it does not exist on disk — skipping "
-                "(possible data loss on shard {})",
-                fileMeta.fileNumber, path, shardId_);
-        }
-    }
-
-    // Close any deferred readers whose last scan has finished.
-    co_await drainPendingCloseReaders(false);
-}
-
-// Close deferred readers once no in-flight scan holds them (use_count()==1
-// means pendingCloseReaders_ holds the only reference). With force=true (used
-// by close()) all remaining readers are closed unconditionally.
-seastar::future<> NativeIndex::drainPendingCloseReaders(bool force) {
-    std::vector<std::shared_ptr<SSTableReader>> toClose;
-    for (auto it = pendingCloseReaders_.begin(); it != pendingCloseReaders_.end();) {
-        if (force || it->use_count() == 1) {
-            toClose.push_back(std::move(*it));
-            it = pendingCloseReaders_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto& reader : toClose) {
-        co_await reader->close();
-    }
-}
-
-// Checks MemTable (sync) then SSTables (async DMA on cache miss).
-seastar::future<std::optional<std::string>> NativeIndex::kvGet(std::string_view key) {
-    // 1. Check active MemTable first (newest) — single-traversal probe
-    std::string value;
-    auto probe = memtable_->probe(key, &value);
-    if (probe == MemTable::ProbeResult::Live) {
-        co_return std::move(value);
-    }
-    if (probe == MemTable::ProbeResult::Tombstone) {
-        co_return std::nullopt;
-    }
-
-    // 2. Check immutable MemTable (being flushed)
-    if (immutableMemtable_) {
-        probe = immutableMemtable_->probe(key, &value);
-        if (probe == MemTable::ProbeResult::Live) {
-            co_return std::move(value);
-        }
-        if (probe == MemTable::ProbeResult::Tombstone) {
-            co_return std::nullopt;
-        }
-    }
-
-    // 3. Check SSTables (newest to oldest = reverse map order by file number)
-    // Snapshot readers into a local vector to prevent iterator invalidation
-    // if refreshSSTables() modifies sstableReaders_ during co_await.
-    {
-        std::vector<std::shared_ptr<SSTableReader>> readers;
-        readers.reserve(sstableReaders_.size());
-        for (auto it = sstableReaders_.rbegin(); it != sstableReaders_.rend(); ++it) {
-            readers.push_back(it->second);
-        }
-        // Hash the key once for all bloom probes across the reader loop
-        const uint64_t keyHash = XXH3_64bits(key.data(), key.size());
-        for (auto& reader : readers) {
-            auto result = co_await reader->get(key, keyHash);
-            if (result.has_value()) {
-                if (isSstableTombstone(*result))
-                    co_return std::nullopt;
-                co_return result;
-            }
-        }
-    }
-
-    co_return std::nullopt;
-}
-
-// Step 8: Existence check without copying the value.
-seastar::future<bool> NativeIndex::kvExists(std::string_view key) {
-    // 1. Check active MemTable first (newest) — single-traversal probe
-    auto probe = memtable_->probe(key);
-    if (probe == MemTable::ProbeResult::Live)
-        co_return true;
-    if (probe == MemTable::ProbeResult::Tombstone)
-        co_return false;
-
-    // 2. Check immutable MemTable (being flushed)
-    if (immutableMemtable_) {
-        probe = immutableMemtable_->probe(key);
-        if (probe == MemTable::ProbeResult::Live)
-            co_return true;
-        if (probe == MemTable::ProbeResult::Tombstone)
-            co_return false;
-    }
-
-    // 3. Check SSTables (newest to oldest).
-    // Snapshot readers to prevent iterator invalidation across co_await.
-    {
-        std::vector<std::shared_ptr<SSTableReader>> readers;
-        readers.reserve(sstableReaders_.size());
-        for (auto it = sstableReaders_.rbegin(); it != sstableReaders_.rend(); ++it) {
-            readers.push_back(it->second);
-        }
-        // Hash the key once for all bloom probes across the reader loop
-        const uint64_t keyHash = XXH3_64bits(key.data(), key.size());
-        for (auto& reader : readers) {
-            // get() returns nullopt on bloom-filter rejection, so the
-            // fast-path is preserved.
-            auto result = co_await reader->get(key, keyHash);
-            if (result.has_value())
-                co_return !isSstableTombstone(*result);
-        }
-    }
-
-    co_return false;
-}
-
-// Keep WAL generation and memtable ownership paired across I/O suspension.
-// Ordering the two writes alone is insufficient: an insert arriving AFTER
-// the memtable swap but DURING rotate() can still land in the old WAL, which
-// will be deleted without its new-memtable record ever reaching an SSTable.
-seastar::future<> NativeIndex::kvPut(const std::string& key, const std::string& value) {
-    IndexWriteBatch batch;
-    batch.put(key, value);
-    co_await kvWriteBatch(batch);
-}
-
-seastar::future<> NativeIndex::kvDelete(const std::string& key) {
-    IndexWriteBatch batch;
-    batch.remove(key);
-    co_await kvWriteBatch(batch);
-}
-
-seastar::future<> NativeIndex::kvWriteBatch(const IndexWriteBatch& batch) {
-    {
-        auto units = co_await seastar::get_units(flushMutex_, 1);
-        co_await appendAndApplyBatch(batch);
-    }
-    co_await maybeFlushMemTable();
-}
-
-seastar::future<> NativeIndex::recoverWriteState() {
-    if (rotationPending_)
-        co_await beginMemtableFlush();
-    if (pendingWrite_) {
-        // Duplicate puts/deletes are idempotent. Keep the owned batch until
-        // BOTH WAL staging and complete memtable application have succeeded.
-        co_await wal_->append(*pendingWrite_);
-        pendingWrite_->applyTo(*memtable_);
-        pendingWrite_.reset();
-    }
-}
-
-seastar::future<> NativeIndex::appendAndApplyBatch(const IndexWriteBatch& batch) {
-    co_await recoverWriteState();
-    pendingWrite_.emplace(batch);  // allocate the retry record before mutating anything
-    co_await recoverWriteState();
-}
-
-// Async streaming kvPrefixScan using MergeIterator.
-// SSTable block reads may require DMA I/O on cache miss.
-seastar::future<> NativeIndex::kvPrefixScan(const std::string& prefix, ScanCallback fn) {
-    // Count valid sources and track if we can use the single-source fast path
-    bool memtableEmpty = memtable_->empty();
-    bool immutableEmpty = !immutableMemtable_ || immutableMemtable_->empty();
-    size_t sstCount = sstableReaders_.size();
-
-    // Exclusive upper bound for the prefix — computed once for all SSTables.
-    const std::string nextPrefix = nextPrefixBound(prefix);
-
-    // Fast path: single SSTable, empty memtables — skip MergeIterator entirely.
-    // This is the common case after compaction.
-    if (memtableEmpty && immutableEmpty && sstCount == 1) {
-        auto reader = sstableReaders_.begin()->second;  // shared_ptr copy
-        if (!rangeMayContainPrefix(reader->metadata(), prefix, nextPrefix)) {
-            co_return;  // key range cannot intersect the prefix
-        }
-        auto iter = reader->newIterator();
-        co_await iter->seek(prefix);
-        while (iter->valid()) {
-            auto key = iter->key();
-            if (key.size() < prefix.size() || std::memcmp(key.data(), prefix.data(), prefix.size()) != 0) {
-                break;
-            }
-            // Skip tombstones in single-source scan
-            auto val = iter->value();
-            if (!isSstableTombstone(val)) {
-                if (!fn(key, val))
-                    break;
-            }
-            co_await iter->next();
-        }
-        co_return;
-    }
-
-    // Fast path: single MemTable, no SSTables — skip MergeIterator entirely.
-    if (!memtableEmpty && immutableEmpty && sstCount == 0) {
-        auto iter = memtable_->newIterator();
-        iter.seek(prefix);
-        while (iter.valid()) {
-            auto key = iter.key();
-            if (key.size() < prefix.size() || std::memcmp(key.data(), prefix.data(), prefix.size()) != 0) {
-                break;
-            }
-            // Skip tombstones in single-source scan
-            if (!iter.isTombstone()) {
-                if (!fn(key, iter.value()))
-                    break;
-            }
-            iter.next();
-        }
-        co_return;
-    }
-
-    // General path: multiple sources — use MergeIterator.
-    // Sources take shared ownership of the memtables: the background flush may
-    // reset immutableMemtable_ (and a concurrent swap may replace memtable_)
-    // while this scan is suspended in an SSTable block read.
-    std::vector<std::unique_ptr<IteratorSource>> sources;
-    sources.push_back(std::make_unique<MemTableIteratorSource>(memtable_, 0));
-
-    int nextPriority = 1;
-    if (immutableMemtable_) {
-        sources.push_back(std::make_unique<MemTableIteratorSource>(immutableMemtable_, nextPriority));
-        ++nextPriority;
-    }
-
-    // Step 4: Iterate map in ascending file number order (oldest first → highest priority).
-    // Snapshot shared_ptrs to keep readers alive for the entire scan duration,
-    // preventing use-after-free if refreshSSTables() runs during co_await.
-    std::vector<std::shared_ptr<SSTableReader>> readerSnapshot;
-    readerSnapshot.reserve(sstableReaders_.size());
-    int sstPriority = nextPriority + static_cast<int>(sstableReaders_.size());
-    for (auto& [fileNum, reader] : sstableReaders_) {
-        // Range pruning: skip SSTables whose [minKey, maxKey] cannot intersect
-        // the prefix — avoids a block read + heap entry per excluded file.
-        if (!rangeMayContainPrefix(reader->metadata(), prefix, nextPrefix)) {
-            --sstPriority;
-            continue;
-        }
-        readerSnapshot.push_back(reader);
-        sources.push_back(std::make_unique<SSTableBorrowedIteratorSource>(reader.get(), sstPriority));
-        --sstPriority;
-    }
-
-    MergeIterator merger(std::move(sources));
-    co_await merger.seek(prefix);
-
-    while (merger.valid()) {
-        auto key = merger.key();
-        if (key.size() < prefix.size() || std::memcmp(key.data(), prefix.data(), prefix.size()) != 0) {
-            break;
-        }
-        if (!fn(key, merger.value()))
-            break;
-        co_await merger.next();
-    }
-}
-
-seastar::future<> NativeIndex::waitForFlush() {
-    // All callers hold flushMutex_: no other caller can consume/replace this
-    // future while we wait. The background task never takes this mutex.
-    bool failed = false;
-    if (flushFuture_) {
-        try {
-            co_await flushFuture_->get_future();
-        } catch (...) {
-            failed = true;
-            ::native_index_log.warn("Retrying failed background index flush on shard {}", shardId_);
-        }
-        flushFuture_.reset();
-    }
-    if (rotationPending_)
-        co_await beginMemtableFlush();
-    if (immutableMemtable_) {
-        co_await finishImmutableFlush();
-    } else if (failed) {
-        // Failure may have happened in maintenance after the immutable and
-        // WAL were safely retired. Retry maintenance, not the old data.
-        co_await compaction_->maybeCompact();
-        co_await refreshSSTables();
-    }
-}
-
-seastar::future<> NativeIndex::beginMemtableFlush() {
-    assert(!immutableMemtable_ && !immutableWalPath_);
-    auto fresh = std::make_shared<MemTable>();
-    // A failed rotate must be retried before any append: flushTail may already
-    // have finalized the old WAL's partial block. Until rotate succeeds the
-    // original active memtable remains readable and paired with that WAL.
-    rotationPending_ = true;
-    auto path = co_await wal_->rotate();
-    immutableWalPath_.emplace(std::move(path));
-    immutableMemtable_ = std::exchange(memtable_, std::move(fresh));
-    rotationPending_ = false;
-}
-
-seastar::future<> NativeIndex::finishImmutableFlush() {
-    assert(immutableMemtable_ && immutableWalPath_);
-    co_await doFlushImmutableMemTable();
-    co_await IndexWAL::deleteFile(*immutableWalPath_);
-    immutableWalPath_.reset();
-    immutableMemtable_.reset();
-    co_await compaction_->maybeCompact();
-    co_await refreshSSTables();
-}
-
-seastar::future<> NativeIndex::maybeFlushMemTable() {
-    auto threshold = timestar::config().index.write_buffer_size;
-    if (memtable_->approximateMemoryUsage() < threshold)
-        co_return;
-
-    // Serialize the entire check→swap→rotate→schedule region: without this,
-    // two coroutines crossing the threshold both swapped memtable_ into
-    // immutableMemtable_ — the second swap destroyed the first's unflushed
-    // memtable and its WAL was deleted after flushing the wrong data.
-    auto flushUnits = co_await seastar::get_units(flushMutex_, 1);
-
-    co_await recoverWriteState();
-
-    // Re-check after acquiring — another coroutine may have flushed already.
-    auto usage = memtable_->approximateMemoryUsage();
-    if (usage < threshold)
-        co_return;
-
-    ::native_index_log.info("Flushing MemTable: {} bytes >= {} threshold", usage, threshold);
-
-    // Phase 2+3+4: Flush dirty bitmaps, day bitmaps, HLLs, and blooms before memtable swap
+// Called by store_ with its flush mutex held, right before a memtable freezes
+// (both the background and the blocking flush). Dirty bitmaps, day bitmaps,
+// HLLs and blooms live only in RAM until they are staged here, so they must
+// ride in the memtable that is about to be written out.
+seastar::future<> NativeIndex::stageDirtyCachesBeforeFlush() {
     if (!bitmapCache_.empty() || !dayBitmapCache_.empty() || !hllCacheDirty_.empty() ||
         !dirtyMeasurementBlooms_.empty()) {
         co_await flushDirtyCachesToMemtable();
@@ -879,89 +354,6 @@ seastar::future<> NativeIndex::maybeFlushMemTable() {
         trimSchemaCaches();
         trimMeasurementBloomCache();
     }
-
-    // If a previous flush is still in progress, wait for it
-    co_await waitForFlush();
-
-    if (memtable_->empty())
-        co_return;
-    co_await beginMemtableFlush();
-
-    // Schedule the flush asynchronously — writer is NOT blocked.
-    // The index owns the immutable/WAL pair even if this future fails.
-    flushFuture_.emplace(finishImmutableFlush());
-}
-
-// Blocking flush — used by close() and compact() where we need synchronous completion.
-seastar::future<> NativeIndex::flushMemTable() {
-    // Same serialization as maybeFlushMemTable — the swap/rotate region must
-    // never run concurrently with another flush.
-    auto flushUnits = co_await seastar::get_units(flushMutex_, 1);
-    co_await recoverWriteState();
-    co_await waitForFlush();
-
-    // Phase 2+3+4: Flush dirty bitmaps, day bitmaps, HLLs, and blooms before checking empty
-    if (!bitmapCache_.empty() || !dayBitmapCache_.empty() || !hllCacheDirty_.empty() ||
-        !dirtyMeasurementBlooms_.empty()) {
-        co_await flushDirtyCachesToMemtable();
-        trimBitmapCache();
-        trimDayBitmapCache();
-        trimHllCache();        // Step 7
-        trimTagValuesCache();  // Step 6
-        trimSchemaCaches();
-        trimMeasurementBloomCache();
-    }
-
-    if (memtable_->empty()) {
-        co_return;
-    }
-    co_await beginMemtableFlush();
-    co_await finishImmutableFlush();
-}
-
-// Writes the immutable memtable to an SSTable. Does NOT touch active memtable.
-seastar::future<> NativeIndex::doFlushImmutableMemTable() {
-    if (!immutableMemtable_ || immutableMemtable_->empty())
-        co_return;
-
-    ::native_index_log.info("Flushing immutable MemTable: {} entries, {} approx bytes", immutableMemtable_->size(),
-                            immutableMemtable_->approximateMemoryUsage());
-
-    // Write immutable MemTable to a new SSTable. (No separate counting pass —
-    // it walked the entire memtable synchronously just for a log line, and
-    // its empty-guard was unreachable behind the empty() check above.)
-    uint64_t fileNum = manifest_->nextFileNumber();
-    auto path = sstFilename(fileNum);
-    auto writer = co_await SSTableWriter::create(path, timestar::config().index.block_size,
-                                                 timestar::config().index.bloom_filter_bits);
-
-    auto it = immutableMemtable_->newIterator();
-    it.seekToFirst();
-    size_t addCount = 0;
-    while (it.valid()) {
-        // Tombstones are written with a sentinel value to suppress older
-        // values in lower-level SSTables until compaction GC.
-        if (it.isTombstone()) {
-            writer.add(it.key(), SSTABLE_TOMBSTONE);
-        } else {
-            writer.add(it.key(), it.value());
-        }
-        if (++addCount % 1024 == 0) {
-            co_await writer.flushPending();
-        }
-        it.next();
-    }
-    co_await writer.flushPending();
-
-    ::native_index_log.info("SSTable write starting for file {}", fileNum);
-    auto meta = co_await writer.finish();
-    ::native_index_log.info("SSTable write complete: {} entries, {} bytes", meta.entryCount, meta.fileSize);
-    meta.fileNumber = fileNum;
-    meta.level = 0;
-    co_await manifest_->addFile(meta);
-
-    // Refresh SSTable readers so queries see the new file
-    co_await refreshSSTables();
 }
 
 // ============================================================================
@@ -1004,15 +396,22 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(std::string measur
     // ensuring index metadata lookups match data lookups without recomputation.
     std::string seriesKey = timestar::buildSeriesKey(measurement, tags, field);
     SeriesId128 seriesId = SeriesId128::fromSeriesKey(seriesKey);
-    co_return co_await getOrCreateSeriesId(seriesId, measurement, tags, field);
+    if (seriesCacheContains(seriesId) && localIdMap_.getLocalId(seriesId).has_value()) {
+        return seastar::make_ready_future<SeriesId128>(seriesId);
+    }
+    return [](NativeIndex* self, SeriesId128 id, std::string m, std::map<std::string, std::string> t,
+              std::string f) -> seastar::future<SeriesId128> {
+        co_return co_await self->getOrCreateSeriesIdCold(id, m, t, f);
+    }(this, seriesId, std::move(measurement), std::move(tags), std::move(field));
 }
 
 // Fast overload: caller supplies the pre-computed series ID, so the common
-// already-indexed path does zero string building / hashing / map copying.
+// already-indexed path returns synchronously without allocating a coroutine
+// frame, building strings, hashing, or copying maps.
 seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 seriesId, const std::string& measurement,
                                                               const std::map<std::string, std::string>& tags,
                                                               const std::string& field) {
-    // Fast path: already indexed (no string allocation needed).
+    // Fast path: already indexed (no coroutine frame or string allocation needed).
     //
     // The LocalId check is not redundant: a series whose forward mapping was
     // lost (a skipped LocalIdMap restore entry — see open()) would otherwise
@@ -1021,8 +420,14 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 series
     // through re-assigns and re-persists it; every write below is idempotent
     // for an existing series.
     if (seriesCacheContains(seriesId) && localIdMap_.getLocalId(seriesId).has_value()) {
-        co_return seriesId;
+        return seastar::make_ready_future<SeriesId128>(seriesId);
     }
+    return getOrCreateSeriesIdCold(seriesId, measurement, tags, field);
+}
+
+seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesIdCold(SeriesId128 seriesId, const std::string& measurement,
+                                                                  const std::map<std::string, std::string>& tags,
+                                                                  const std::string& field) {
 
     // A field/tag blob is a read-modify-write transaction, not just an atomic
     // KV put. Keep its snapshot protected through all cold loads and commit.
@@ -1036,8 +441,8 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 series
             tagValuesCache_.clear();
         }
     });
-    if (pendingWrite_ || rotationPending_) {
-        auto units = co_await seastar::get_units(flushMutex_, 1);
+    if (store_.needsWriteRecovery()) {
+        auto units = co_await seastar::get_units(store_.flushMutex(), 1);
         co_await recoverWriteState();
     }
 
@@ -1076,9 +481,20 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 series
     // A failed earlier creation may have assigned this ID before a flush
     // advanced the checkpoint past it. Atomically lower that checkpoint with
     // the retried metadata, so a crash cannot skip its still-volatile postings.
-    auto checkpoint = co_await kvGet(ke::encodePostingsWatermarkKey());
-    const uint32_t repairFrom = checkpoint ? std::min(localId, ke::decodeLocalId(*checkpoint)) : 0;
-    batch.put(ke::encodePostingsWatermarkKey(), ke::encodeLocalId(repairFrom));
+    // Cache the persisted watermark in RAM to avoid an LSM lookup + redundant
+    // identical WAL put on every new series.
+    if (!postingsWatermarkKnown_) {
+        auto checkpoint = co_await kvGet(ke::encodePostingsWatermarkKey());
+        postingsWatermarkKnown_ = true;
+        postingsWatermarkCached_ =
+            checkpoint.has_value() ? std::optional<uint32_t>(ke::decodeLocalId(*checkpoint)) : std::nullopt;
+    }
+    const bool needWatermarkPut = !postingsWatermarkCached_.has_value() || localId < *postingsWatermarkCached_;
+    const uint32_t repairFrom =
+        postingsWatermarkCached_.has_value() ? std::min(localId, *postingsWatermarkCached_) : 0;
+    if (needWatermarkPut) {
+        batch.put(ke::encodePostingsWatermarkKey(), ke::encodeLocalId(repairFrom));
+    }
 
     // Phase 2: Add local ID to dirty postings bitmaps (TAG_INDEX/GROUP_BY_INDEX removed in Phase 3)
     std::string bitmapCacheKey;
@@ -1189,6 +605,12 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 series
     // successful metadata barrier recovers pending writes before broadcasting.
     pendingSchemaUpdate_.merge(schemaUpdate);
     co_await kvWriteBatch(batch);
+    if (needWatermarkPut) {
+        postingsWatermarkKnown_ = true;
+        postingsWatermarkCached_ = postingsWatermarkCached_.has_value()
+                                       ? std::min(*postingsWatermarkCached_, repairFrom)
+                                       : repairFrom;
+    }
     schemaCommitted = true;
     seriesCacheInsert(seriesId);
 
@@ -1223,11 +645,15 @@ seastar::future<std::optional<SeriesId128>> NativeIndex::getSeriesId(const std::
 }
 
 seastar::future<std::optional<SeriesMetadata>> NativeIndex::getSeriesMetadata(const SeriesId128& seriesId) {
-    // Check metadata cache
+    // Check metadata cache synchronously (no coroutine frame on hit)
     auto cached = seriesMetadataCache_.get(seriesId);
-    if (cached)
-        co_return *cached;
+    if (cached) {
+        return seastar::make_ready_future<std::optional<SeriesMetadata>>(std::move(*cached));
+    }
+    return getSeriesMetadataCold(seriesId);
+}
 
+seastar::future<std::optional<SeriesMetadata>> NativeIndex::getSeriesMetadataCold(SeriesId128 seriesId) {
     auto key = ke::encodeSeriesMetadataKey(seriesId);
     auto val = co_await kvGet(key);
     if (!val.has_value())
@@ -2218,20 +1644,9 @@ size_t NativeIndex::getSeriesCountSync() const {
 }
 
 seastar::future<> NativeIndex::compact() {
-    // Wait for any in-flight background flush, then flush active memtable
-    if (memtable_) {
-        co_await flushMemTable();
-    }
-
-    // Retire all readers before compaction (compaction deletes files). Deferred
-    // close: an in-flight scan may still hold a snapshot of these readers.
-    for (auto& [fileNum, reader] : sstableReaders_) {
-        pendingCloseReaders_.push_back(std::move(reader));
-    }
-    sstableReaders_.clear();
-
-    co_await compaction_->compactAll();
-    co_await refreshSSTables();
+    // Flushes the active memtable (staging dirty caches first), retires the
+    // readers and merges every SSTable.
+    co_await store_.compactAll();
 
     // Step 5: measurementSeriesCache_ removed — no cache to clear
 }
@@ -2251,7 +1666,8 @@ void NativeIndex::buildBitmapCacheKey(std::string& out, const std::string& measu
     out += tagValue;
 }
 
-void NativeIndex::flushDirtyBitmaps(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys) {
+void NativeIndex::flushDirtyBitmaps(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys,
+                                    std::optional<uint32_t>* outWatermark) {
     // Persist the local ID counter once per flush
     if (localIdMap_.size() > 0) {
         batch.put(ke::encodeLocalIdCounterKey(), ke::encodeLocalId(localIdMap_.nextId()));
@@ -2319,6 +1735,9 @@ void NativeIndex::flushDirtyBitmaps(IndexWriteBatch& batch, std::vector<std::str
     if (stillDirty.empty() && !postingsRepairInProgress_) {
         const uint32_t watermark = pendingPostingsIds_.empty() ? localIdMap_.nextId() : *pendingPostingsIds_.begin();
         batch.put(ke::encodePostingsWatermarkKey(), ke::encodeLocalId(watermark));
+        if (outWatermark) {
+            *outWatermark = watermark;
+        }
     }
     for (auto& key : stillDirty) {
         bitmapCacheDirtyKeys_.insert(std::move(key));
@@ -2782,6 +2201,8 @@ void NativeIndex::restoreAfterFailedFlush(const FlushRollback& rollback) {
     // the postings watermark must not be believed: it is only ever persisted
     // inside the batch, so the on-disk one is still the older, correct value.
     lastFlushedLocalId_ = rollback.lastFlushedLocalId;
+    postingsWatermarkKnown_ = false;
+    postingsWatermarkCached_.reset();
     restoreDirtyDayBitmaps(rollback.dayBitmapKeys, rollback.dayBitmapWatermark);
 }
 
@@ -2803,12 +2224,17 @@ seastar::future<> NativeIndex::flushDirtyCachesToMemtable() {
     const auto rollback = snapshotDirtyState();
     try {
         IndexWriteBatch batch;
-        flushDirtyBitmaps(batch);
+        std::optional<uint32_t> flushedWatermark;
+        flushDirtyBitmaps(batch, nullptr, &flushedWatermark);
         flushDirtyDayBitmaps(batch);
         flushDirtyHLLs(batch);
         co_await flushDirtyMeasurementBlooms(batch);
         if (!batch.empty()) {
             co_await appendAndApplyBatch(batch);
+        }
+        if (flushedWatermark.has_value()) {
+            postingsWatermarkKnown_ = true;
+            postingsWatermarkCached_ = *flushedWatermark;
         }
     } catch (...) {
         restoreAfterFailedFlush(rollback);
@@ -2827,7 +2253,7 @@ seastar::future<> NativeIndex::flushDayBitmapsNow() {
     // memtable_, which a concurrent flush may be swapping.
     // Acquire even with no dirty keys: another flush can have cleared them
     // while its prepared batch is still awaiting bloom reads or WAL append.
-    auto flushUnits = co_await seastar::get_units(flushMutex_, 1);
+    auto flushUnits = co_await seastar::get_units(store_.flushMutex(), 1);
     co_await recoverWriteState();
     if (dayBitmapCacheDirtyKeys_.empty() && !dayBitmapWatermarkNeedsAdvance())
         co_return;
@@ -2856,7 +2282,7 @@ seastar::future<> NativeIndex::flushDayBitmapsNow() {
 
 seastar::future<> NativeIndex::sync() {
     co_await flushDayBitmapsNow();
-    co_await wal_->sync();
+    co_await store_.syncDurable();
 }
 
 seastar::future<> NativeIndex::noteClampedHistory(const std::string& measurement, uint32_t refusedThroughDay) {
@@ -2994,7 +2420,7 @@ seastar::future<uint64_t> NativeIndex::rebuildDayBitmapsFromBounds(const std::ve
         // this whole change exists to fix.
         if (dayBitmapCacheDirtyKeys_.size() >= kRebuildFlushEveryDirtyKeys) {
             co_await flushDayBitmapsNow();
-            auto units = co_await seastar::get_units(flushMutex_, 1);
+            auto units = co_await seastar::get_units(store_.flushMutex(), 1);
             trimDayBitmapCache();
         }
     }
@@ -3012,7 +2438,7 @@ seastar::future<uint64_t> NativeIndex::rebuildDayBitmapsFromBounds(const std::ve
     // complete because new data writes persist membership before acknowledging.
     if (!incomplete)
         co_await setDayBitmapCoverage(fromDay, hasUnrepairedFuture ? toDay : UINT32_MAX);
-    co_await wal_->sync();
+    co_await store_.syncDurable();
     co_return added;
 }
 
@@ -3026,7 +2452,7 @@ seastar::future<> NativeIndex::setDayBitmapCoverage(uint32_t firstDay, uint32_t 
 
 seastar::future<> NativeIndex::disableDayPruning() {
     co_await setDayBitmapCoverage(1, 0);
-    co_await wal_->sync();
+    co_await store_.syncDurable();
 }
 
 // Fraction of this shard's arena that ALL index caches together may occupy.
@@ -3490,97 +2916,118 @@ NativeIndex::findSeriesWithMetadataTimeScopedCached(const std::string& measureme
 // ============================================================================
 
 seastar::future<> NativeIndex::updateHLL(const std::string& measurement, uint32_t localId) {
-    std::string key;
+    static thread_local std::string key;
+    key.clear();
     key.reserve(measurement.size() + 1);
-    key += measurement;
+    key.append(measurement);
     key.push_back('\0');
 
     auto it = hllCache_.find(key);
+    if (it != hllCache_.end()) [[likely]] {
+        it.value().add(localId);
+        if (hllCacheDirty_.find(key) == hllCacheDirty_.end()) {
+            hllCacheDirty_.insert(key);
+        }
+        return seastar::make_ready_future<>();
+    }
+    return updateHLLCold(std::string(key), measurement, localId);
+}
+
+seastar::future<> NativeIndex::updateHLLCold(std::string key, std::string measurement, uint32_t localId) {
+    // Try loading from KV
+    auto kvKey = ke::encodeCardinalityHLLKey(measurement);
+    auto val = co_await kvGet(kvKey);
+    // Re-find after co_await: a concurrent update may have created this
+    // entry (from the same persisted base) and already added IDs —
+    // overwriting it would silently lose those adds.
+    auto it = hllCache_.find(key);
     if (it == hllCache_.end()) {
-        // Try loading from KV
-        auto kvKey = ke::encodeCardinalityHLLKey(measurement);
-        auto val = co_await kvGet(kvKey);
-        // Re-find after co_await: a concurrent update may have created this
-        // entry (from the same persisted base) and already added IDs —
-        // overwriting it would silently lose those adds.
-        it = hllCache_.find(key);
-        if (it == hllCache_.end()) {
-            if (val.has_value() && val->size() >= HyperLogLog::SERIALIZED_SIZE) {
-                it = hllCache_.try_emplace(key, HyperLogLog::deserialize(*val)).first;
-            } else {
-                if (val.has_value()) {
-                    // Short payload: the persisted sketch is truncated. Starting
-                    // a fresh one is fine for accuracy (it re-accumulates), but
-                    // it must not be flushed OVER the persisted bytes as though
-                    // it were authoritative — that discards whatever survived
-                    // and turns a partial loss into a total one. Left out of the
-                    // dirty set below by returning before it is marked.
-                    ::native_index_log.warn(
-                        "Truncated cardinality sketch for measurement '{}' ({} of {} bytes) — estimates will "
-                        "re-accumulate from empty; not overwriting the persisted copy",
-                        measurement, val->size(), HyperLogLog::SERIALIZED_SIZE);
-                    auto fresh = hllCache_.try_emplace(key).first;
-                    fresh.value().add(localId);
-                    co_return;
-                }
-                it = hllCache_.try_emplace(key).first;
+        if (val.has_value() && val->size() >= HyperLogLog::SERIALIZED_SIZE) {
+            it = hllCache_.try_emplace(key, HyperLogLog::deserialize(*val)).first;
+        } else {
+            if (val.has_value()) {
+                // Short payload: the persisted sketch is truncated. Starting
+                // a fresh one is fine for accuracy (it re-accumulates), but
+                // it must not be flushed OVER the persisted bytes as though
+                // it were authoritative — that discards whatever survived
+                // and turns a partial loss into a total one. Left out of the
+                // dirty set below by returning before it is marked.
+                ::native_index_log.warn(
+                    "Truncated cardinality sketch for measurement '{}' ({} of {} bytes) — estimates will "
+                    "re-accumulate from empty; not overwriting the persisted copy",
+                    measurement, val->size(), HyperLogLog::SERIALIZED_SIZE);
+                auto fresh = hllCache_.try_emplace(key).first;
+                fresh.value().add(localId);
+                co_return;
             }
+            it = hllCache_.try_emplace(key).first;
         }
     }
     it.value().add(localId);
-    hllCacheDirty_.insert(key);
+    hllCacheDirty_.insert(std::move(key));
 }
 
 seastar::future<> NativeIndex::updateTagHLL(const std::string& measurement, const std::string& tagKey,
                                             const std::string& tagValue, uint32_t localId,
                                             const std::string& seedBitmapKey) {
-    std::string key;
+    static thread_local std::string key;
+    key.clear();
     key.reserve(measurement.size() + 1 + tagKey.size() + 1 + tagValue.size());
-    key += measurement;
+    key.append(measurement);
     key.push_back('\0');
-    key += tagKey;
+    key.append(tagKey);
     key.push_back('\0');
-    key += tagValue;
+    key.append(tagValue);
 
     auto it = hllCache_.find(key);
-    if (it == hllCache_.end()) {
-        // Try loading from KV
-        auto kvKey = ke::encodeCardinalityHLLKey(measurement, tagKey, tagValue);
-        auto val = co_await kvGet(kvKey);
-        // Re-find after co_await (see updateHLL).
-        it = hllCache_.find(key);
-        if (it == hllCache_.end()) {
-            if (val.has_value() && val->size() >= HyperLogLog::SERIALIZED_SIZE) {
-                it = hllCache_.try_emplace(key, HyperLogLog::deserialize(*val)).first;
-            } else {
-                it = hllCache_.try_emplace(key).first;
-            }
-            // Seed from the exact bitmap on BOTH branches (HLL adds are
-            // idempotent, so re-seeding is harmless):
-            //  - fresh sketch: the tag value just crossed the cardinality
-            //    threshold, and without seeding it would count only the ids
-            //    added from here on (under-reporting by ~the threshold);
-            //  - deserialized sketch: a sketch persisted below the threshold
-            //    by an older version stopped receiving ids when the threshold
-            //    was introduced; merging the bitmap back-fills the frozen gap.
-            // The bitmap is RE-LOOKED-UP here, after the kvGet suspension —
-            // the caller's pointer would have dangled across it (robin_map
-            // rehash/trim).
-            co_await withPostingsBitmap(seedBitmapKey, [&](const roaring::Roaring* bitmap) {
-                // Re-find after loading: either cache may have rehashed or been trimmed.
-                auto sketch = hllCache_.try_emplace(key).first;
-                if (bitmap) {
-                    for (uint32_t existingId : *bitmap)
-                        sketch.value().add(existingId);
-                }
-                sketch.value().add(localId);
-                hllCacheDirty_.insert(key);
-            });
-            co_return;
+    if (it != hllCache_.end()) [[likely]] {
+        it.value().add(localId);
+        if (hllCacheDirty_.find(key) == hllCacheDirty_.end()) {
+            hllCacheDirty_.insert(key);
         }
+        return seastar::make_ready_future<>();
+    }
+    return updateTagHLLCold(std::string(key), measurement, tagKey, tagValue, localId, seedBitmapKey);
+}
+
+seastar::future<> NativeIndex::updateTagHLLCold(std::string key, std::string measurement, std::string tagKey,
+                                                std::string tagValue, uint32_t localId, std::string seedBitmapKey) {
+    // Try loading from KV
+    auto kvKey = ke::encodeCardinalityHLLKey(measurement, tagKey, tagValue);
+    auto val = co_await kvGet(kvKey);
+    // Re-find after co_await (see updateHLL).
+    auto it = hllCache_.find(key);
+    if (it == hllCache_.end()) {
+        if (val.has_value() && val->size() >= HyperLogLog::SERIALIZED_SIZE) {
+            it = hllCache_.try_emplace(key, HyperLogLog::deserialize(*val)).first;
+        } else {
+            it = hllCache_.try_emplace(key).first;
+        }
+        // Seed from the exact bitmap on BOTH branches (HLL adds are
+        // idempotent, so re-seeding is harmless):
+        //  - fresh sketch: the tag value just crossed the cardinality
+        //    threshold, and without seeding it would count only the ids
+        //    added from here on (under-reporting by ~the threshold);
+        //  - deserialized sketch: a sketch persisted below the threshold
+        //    by an older version stopped receiving ids when the threshold
+        //    was introduced; merging the bitmap back-fills the frozen gap.
+        // The bitmap is RE-LOOKED-UP here, after the kvGet suspension —
+        // the caller's pointer would have dangled across it (robin_map
+        // rehash/trim).
+        co_await withPostingsBitmap(seedBitmapKey, [&](const roaring::Roaring* bitmap) {
+            // Re-find after loading: either cache may have rehashed or been trimmed.
+            auto sketch = hllCache_.try_emplace(key).first;
+            if (bitmap) {
+                for (uint32_t existingId : *bitmap)
+                    sketch.value().add(existingId);
+            }
+            sketch.value().add(localId);
+            hllCacheDirty_.insert(key);
+        });
+        co_return;
     }
     it.value().add(localId);
-    hllCacheDirty_.insert(key);
+    hllCacheDirty_.insert(std::move(key));
 }
 
 void NativeIndex::flushDirtyHLLs(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys) {
@@ -3606,7 +3053,7 @@ void NativeIndex::flushDirtyHLLs(IndexWriteBatch& batch, std::vector<std::string
 }
 
 seastar::future<> NativeIndex::rebuildMeasurementBlooms() {
-    auto units = co_await seastar::get_units(flushMutex_, 1);
+    auto units = co_await seastar::get_units(store_.flushMutex(), 1);
     co_await recoverWriteState();
     const auto rollback = snapshotDirtyState();
     try {
@@ -3902,8 +3349,8 @@ seastar::future<> NativeIndex::applySchemaUpdate(SchemaUpdate update) {
             tagValuesCache_.clear();
         }
     });
-    if (pendingWrite_ || rotationPending_) {
-        auto units = co_await seastar::get_units(flushMutex_, 1);
+    if (store_.needsWriteRecovery()) {
+        auto units = co_await seastar::get_units(store_.flushMutex(), 1);
         co_await recoverWriteState();
     }
     IndexWriteBatch batch;

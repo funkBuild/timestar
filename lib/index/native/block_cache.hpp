@@ -1,11 +1,12 @@
 #pragma once
 
+#include <tsl/robin_map.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <seastar/core/shared_ptr.hh>
 #include <string>
-#include <unordered_map>
 
 namespace timestar::index {
 
@@ -22,11 +23,39 @@ public:
     // Look up a cached block. Returns shared_ptr to block data on hit (zero-copy),
     // or nullptr on miss. Promotes entry to MRU on hit.
     seastar::lw_shared_ptr<const std::string> get(uint64_t cacheId, size_t blockIndex) {
+        if (hasLast_ && lastKey_.cacheId == cacheId && lastKey_.blockIndex == blockIndex) {
+            return lastIter_->data;
+        }
         auto it = map_.find({cacheId, blockIndex});
         if (it == map_.end())
             return nullptr;
-        list_.splice(list_.begin(), list_, it->second);
-        return it->second->data;
+        auto listIt = it->second;
+        if (listIt != list_.begin()) {
+            list_.splice(list_.begin(), list_, listIt);
+        }
+        lastKey_ = {cacheId, blockIndex};
+        lastIter_ = listIt;
+        hasLast_ = true;
+        return listIt->data;
+    }
+
+    // Synchronous non-owning lookup for shard-local callers that do not yield
+    // while reading the block (avoids lw_shared_ptr refcount traffic).
+    const std::string* getPtr(uint64_t cacheId, size_t blockIndex) {
+        if (hasLast_ && lastKey_.cacheId == cacheId && lastKey_.blockIndex == blockIndex) {
+            return lastIter_->data.get();
+        }
+        auto it = map_.find({cacheId, blockIndex});
+        if (it == map_.end())
+            return nullptr;
+        auto listIt = it->second;
+        if (listIt != list_.begin()) {
+            list_.splice(list_.begin(), list_, listIt);
+        }
+        lastKey_ = {cacheId, blockIndex};
+        lastIter_ = listIt;
+        hasLast_ = true;
+        return listIt->data.get();
     }
 
     // Insert a block into the cache. Takes ownership via shared_ptr.
@@ -39,12 +68,18 @@ public:
 
         auto it = map_.find(key);
         if (it != map_.end()) {
-            currentBytes_ -= it->second->entrySize;
-            it->second->data = std::move(data);
-            it->second->entrySize = entrySize;
+            auto listIt = it->second;
+            currentBytes_ -= listIt->entrySize;
+            listIt->data = std::move(data);
+            listIt->entrySize = entrySize;
             currentBytes_ += entrySize;
-            list_.splice(list_.begin(), list_, it->second);
-            return it->second->data;
+            if (listIt != list_.begin()) {
+                list_.splice(list_.begin(), list_, listIt);
+            }
+            lastKey_ = key;
+            lastIter_ = listIt;
+            hasLast_ = true;
+            return listIt->data;
         }
 
         while (!list_.empty() && currentBytes_ + entrySize > maxBytes_) {
@@ -54,6 +89,9 @@ public:
         list_.push_front({key, std::move(data), entrySize});
         map_[key] = list_.begin();
         currentBytes_ += entrySize;
+        lastKey_ = key;
+        lastIter_ = list_.begin();
+        hasLast_ = true;
         return list_.front().data;
     }
 
@@ -65,6 +103,9 @@ public:
 
     // Evict all entries for a given cache ID (called when SSTableReader is destroyed).
     void evict(uint64_t cacheId) {
+        if (hasLast_ && lastKey_.cacheId == cacheId) {
+            hasLast_ = false;
+        }
         for (auto it = list_.begin(); it != list_.end();) {
             if (it->key.cacheId == cacheId) {
                 currentBytes_ -= it->entrySize;
@@ -97,7 +138,7 @@ private:
 
     struct CacheKeyHash {
         size_t operator()(const CacheKey& k) const {
-            return std::hash<uint64_t>()(k.cacheId) ^ (std::hash<size_t>()(k.blockIndex) * 2654435761ULL);
+            return (k.cacheId * 0x9E3779B97F4A7C15ULL) ^ (k.blockIndex * 0xBF58476D1CE4E5B9ULL);
         }
     };
 
@@ -109,7 +150,10 @@ private:
 
     using ListType = std::list<Entry>;
     ListType list_;
-    std::unordered_map<CacheKey, typename ListType::iterator, CacheKeyHash> map_;
+    tsl::robin_map<CacheKey, typename ListType::iterator, CacheKeyHash> map_;
+    CacheKey lastKey_{0, 0};
+    typename ListType::iterator lastIter_{};
+    bool hasLast_ = false;
     size_t maxBytes_;
     size_t currentBytes_ = 0;
 
@@ -117,6 +161,9 @@ private:
         if (list_.empty())
             return;
         auto& back = list_.back();
+        if (hasLast_ && back.key == lastKey_) {
+            hasLast_ = false;
+        }
         currentBytes_ -= back.entrySize;
         map_.erase(back.key);
         list_.pop_back();

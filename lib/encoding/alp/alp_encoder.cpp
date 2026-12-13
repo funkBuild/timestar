@@ -253,6 +253,24 @@ AlpParams findBestExpFac(const double* values, size_t count) {
 
 namespace {
 
+// Thread-local scratch reused across encodeInto() calls on the same shard
+// (eliminates per-call heap allocations for the 1024-element work buffers).
+struct ALPScratchBuffers {
+    std::vector<int64_t> encoded;
+    std::vector<uint16_t> exc_positions;
+    std::vector<uint64_t> exc_values;
+    ALPScratchBuffers() {
+        encoded.reserve(timestar::alp::ALP_VECTOR_SIZE);
+        exc_positions.reserve(timestar::alp::ALP_VECTOR_SIZE);
+        exc_values.reserve(timestar::alp::ALP_VECTOR_SIZE);
+    }
+};
+
+ALPScratchBuffers& getAlpScratch() {
+    static thread_local ALPScratchBuffers scratch;
+    return scratch;
+}
+
 // Calculate required bit width for a range of int64 values
 uint8_t requiredBitWidth(int64_t min_val, int64_t max_val) {
     if (min_val == max_val)
@@ -323,11 +341,11 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
     const uint8_t exp = best.exp;
     const uint8_t fac = best.fac;
 
-    // Per-block scale state, reused across blocks (resize is a no-op once the
-    // vectors have grown). Unused — and never allocated — under ALP_RD.
-    std::vector<int64_t> encoded;
-    std::vector<uint16_t> exc_positions;
-    std::vector<uint64_t> exc_values;
+    // Per-block scale state, reused across calls and blocks via thread-local scratch.
+    auto& scratch = getAlpScratch();
+    auto& encoded = scratch.encoded;
+    auto& exc_positions = scratch.exc_positions;
+    auto& exc_values = scratch.exc_values;
     int64_t min_val = 0;
     int64_t max_val = 0;
 
@@ -523,8 +541,6 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
 
     if (scheme == timestar::alp::SCHEME_ALP || scheme == timestar::alp::SCHEME_ALP_DELTA) {
         // === ALP Encoding (with optional delta) ===
-        std::vector<uint64_t> packed;
-
         for (size_t block = 0; block < num_blocks; ++block) {
             const size_t block_start = block * timestar::alp::ALP_VECTOR_SIZE;
             const size_t block_count =
@@ -537,54 +553,75 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
             int64_t first_value = 0;  // absolute value of first non-exception (for delta)
 
             // === Delta + Zigzag Transform (SCHEME_ALP_DELTA only) ===
+            // Fused single pass computes zigzag(delta) AND tracks min_val/max_val.
             if (scheme == timestar::alp::SCHEME_ALP_DELTA) {
-                // Find first non-exception and save its absolute value
-                size_t exc_scan = 0;
-                size_t first_non_exc = block_count;
-                for (size_t i = 0; i < block_count; ++i) {
-                    if (exc_scan < exc_positions.size() && exc_positions[exc_scan] == i) {
-                        exc_scan++;
-                        continue;
+                if (exc_positions.empty()) {
+                    if (block_count > 0) {
+                        first_value = encoded[0];
+                        int64_t prev_abs = first_value;
+                        encoded[0] = 0;  // zigzag(0) = 0
+                        int64_t dmin = 0;
+                        int64_t dmax = 0;
+                        for (size_t i = 1; i < block_count; ++i) {
+                            const int64_t cur = encoded[i];
+                            const int64_t delta = cur - prev_abs;
+                            prev_abs = cur;
+                            const int64_t zz = static_cast<int64_t>((static_cast<uint64_t>(delta) << 1) ^
+                                                                    static_cast<uint64_t>(delta >> 63));
+                            encoded[i] = zz;
+                            if (zz < dmin)
+                                dmin = zz;
+                            if (zz > dmax)
+                                dmax = zz;
+                        }
+                        min_val = dmin;
+                        max_val = dmax;
+                    } else {
+                        min_val = std::numeric_limits<int64_t>::max();
+                        max_val = std::numeric_limits<int64_t>::min();
                     }
-                    first_non_exc = i;
-                    first_value = encoded[i];
-                    break;
-                }
-
-                // Forward scan: compute deltas and zigzag encode
-                if (first_non_exc < block_count) {
-                    int64_t prev_abs = encoded[first_non_exc];
-                    exc_scan = 0;
-                    while (exc_scan < exc_positions.size() && exc_positions[exc_scan] <= first_non_exc) {
-                        exc_scan++;
-                    }
-                    for (size_t i = first_non_exc + 1; i < block_count; ++i) {
+                } else {
+                    // Find first non-exception and save its absolute value
+                    size_t exc_scan = 0;
+                    size_t first_non_exc = block_count;
+                    for (size_t i = 0; i < block_count; ++i) {
                         if (exc_scan < exc_positions.size() && exc_positions[exc_scan] == i) {
                             exc_scan++;
                             continue;
                         }
-                        int64_t cur = encoded[i];
-                        int64_t delta = cur - prev_abs;
-                        prev_abs = cur;
-                        uint64_t zz = (static_cast<uint64_t>(delta) << 1) ^ static_cast<uint64_t>(delta >> 63);
-                        encoded[i] = static_cast<int64_t>(zz);
+                        first_non_exc = i;
+                        first_value = encoded[i];
+                        break;
                     }
-                    encoded[first_non_exc] = 0;  // zigzag(0) = 0
-                }
 
-                // Recalculate min/max from zigzag values
-                min_val = std::numeric_limits<int64_t>::max();
-                max_val = std::numeric_limits<int64_t>::min();
-                exc_scan = 0;
-                for (size_t i = 0; i < block_count; ++i) {
-                    if (exc_scan < exc_positions.size() && exc_positions[exc_scan] == i) {
-                        exc_scan++;
-                        continue;
+                    // Forward scan: compute deltas, zigzag encode, and track min/max in one pass
+                    if (first_non_exc < block_count) {
+                        int64_t prev_abs = encoded[first_non_exc];
+                        encoded[first_non_exc] = 0;  // zigzag(0) = 0
+                        int64_t dmin = 0;
+                        int64_t dmax = 0;
+                        for (size_t i = first_non_exc + 1; i < block_count; ++i) {
+                            if (exc_scan < exc_positions.size() && exc_positions[exc_scan] == i) {
+                                exc_scan++;
+                                continue;
+                            }
+                            const int64_t cur = encoded[i];
+                            const int64_t delta = cur - prev_abs;
+                            prev_abs = cur;
+                            const int64_t zz = static_cast<int64_t>((static_cast<uint64_t>(delta) << 1) ^
+                                                                    static_cast<uint64_t>(delta >> 63));
+                            encoded[i] = zz;
+                            if (zz < dmin)
+                                dmin = zz;
+                            if (zz > dmax)
+                                dmax = zz;
+                        }
+                        min_val = dmin;
+                        max_val = dmax;
+                    } else {
+                        min_val = std::numeric_limits<int64_t>::max();
+                        max_val = std::numeric_limits<int64_t>::min();
                     }
-                    if (encoded[i] < min_val)
-                        min_val = encoded[i];
-                    if (encoded[i] > max_val)
-                        max_val = encoded[i];
                 }
             }
 
@@ -616,14 +653,11 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
                 target.write(std::bit_cast<uint64_t>(first_value));
             }
 
-            // === FFOR Data ===
-            // ffor_pack writes every output word, so resize() (a no-op after the
-            // first block) replaces the per-block zero-fill assign().
-            size_t packed_words = timestar::alp::ffor_packed_words(block_count, bw);
+            // === FFOR Data (pack directly into target buffer — no scratch copy) ===
+            const size_t packed_words = timestar::alp::ffor_packed_words(block_count, bw);
             if (packed_words > 0) {
-                packed.resize(packed_words);
-                timestar::alp::ffor_pack(encoded.data(), block_count, min_val, bw, packed.data());
-                target.write_array(packed.data(), packed_words);
+                uint8_t* dest = target.grow_uninit(packed_words * sizeof(uint64_t));
+                timestar::alp::ffor_pack(encoded.data(), block_count, min_val, bw, dest);
             }
 
             // === Exception Positions (packed to word boundary) ===
@@ -650,10 +684,6 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
         const uint8_t right_bit_count =
             rd_right_bits ? *rd_right_bits : timestar::alp::ALPRD::findBestSplit(values.data(), total_values);
 
-        // Scratch buffers hoisted out of the block loop
-        std::vector<uint64_t> left_packed;
-        std::vector<uint64_t> right_packed;
-
         for (size_t block = 0; block < num_blocks; ++block) {
             const size_t block_start = block * timestar::alp::ALP_VECTOR_SIZE;
             const size_t block_count =
@@ -679,25 +709,18 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
                 target.write_array(rd.dictionary.data(), rd.dictionary.size());
             }
 
-            // === Left Indices (FFOR packed) ===
-            // ffor_pack_u8 packs straight from the uint8 dictionary indices —
-            // no widen-to-int64 pass. The packers write every output word, so
-            // resize() (a no-op after the first block) replaces the per-block
-            // zero-fill assign().
+            // === Left Indices (FFOR packed directly into target buffer) ===
             if (rd.left_bw > 0) {
-                size_t left_packed_words = timestar::alp::ffor_packed_words(block_count, rd.left_bw);
-                left_packed.resize(left_packed_words);
-                timestar::alp::ffor_pack_u8(rd.left_indices.data(), block_count, rd.left_bw, left_packed.data());
-                target.write_array(left_packed.data(), left_packed_words);
+                const size_t left_packed_words = timestar::alp::ffor_packed_words(block_count, rd.left_bw);
+                uint8_t* dest = target.grow_uninit(left_packed_words * sizeof(uint64_t));
+                timestar::alp::ffor_pack_u8(rd.left_indices.data(), block_count, rd.left_bw, dest);
             }
 
-            // === Right FFOR Data ===
+            // === Right FFOR Data (packed directly into target buffer) ===
             if (rd.right_bw > 0) {
-                size_t right_packed_words = timestar::alp::ffor_packed_words(block_count, rd.right_bw);
-                right_packed.resize(right_packed_words);
-                timestar::alp::ffor_pack_u64(rd.right_parts.data(), block_count, rd.right_for_base, rd.right_bw,
-                                             right_packed.data());
-                target.write_array(right_packed.data(), right_packed_words);
+                const size_t right_packed_words = timestar::alp::ffor_packed_words(block_count, rd.right_bw);
+                uint8_t* dest = target.grow_uninit(right_packed_words * sizeof(uint64_t));
+                timestar::alp::ffor_pack_u64(rd.right_parts.data(), block_count, rd.right_for_base, rd.right_bw, dest);
             }
 
             // === Exception Positions ===

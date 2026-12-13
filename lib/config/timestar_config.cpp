@@ -170,6 +170,40 @@ std::vector<std::string> TimestarConfig::validate() const {
         errors.emplace_back("streaming.heartbeat_interval_seconds must be > 0");
     }
 
+    if (docstore.write_buffer_size == 0) {
+        errors.emplace_back("docstore.write_buffer_size must be > 0");
+    }
+    if (docstore.max_item_bytes == 0) {
+        errors.emplace_back("docstore.max_item_bytes must be > 0");
+    }
+    if (docstore.max_body_bytes < docstore.max_item_bytes) {
+        errors.emplace_back("docstore.max_body_bytes must be >= docstore.max_item_bytes");
+    }
+    if (docstore.page_bytes == 0) {
+        errors.emplace_back("docstore.page_bytes must be > 0");
+    }
+    if (docstore.block_size < 1024) {
+        errors.emplace_back("docstore.block_size must be >= 1024");
+    }
+    if (docstore.wal_sync_mode != "always" && docstore.wal_sync_mode != "interval") {
+        errors.emplace_back("docstore.wal_sync_mode must be \"always\" or \"interval\"");
+    }
+    if (docstore.index_mode != "off" && docstore.index_mode != "advise" && docstore.index_mode != "auto") {
+        errors.emplace_back("docstore.index_mode must be \"off\", \"advise\" or \"auto\"");
+    }
+    if (docstore.index_max_per_collection > 16) {
+        errors.emplace_back("docstore.index_max_per_collection must be <= 16");
+    }
+    if (!(docstore.index_max_selectivity > 0.0 && docstore.index_max_selectivity <= 1.0)) {
+        errors.emplace_back("docstore.index_max_selectivity must be in (0, 1]");
+    }
+    if (!(docstore.index_max_candidate_fraction > 0.0 && docstore.index_max_candidate_fraction <= 1.0)) {
+        errors.emplace_back("docstore.index_max_candidate_fraction must be in (0, 1]");
+    }
+    if (docstore.feed_queue_size == 0) {
+        errors.emplace_back("docstore.feed_queue_size must be > 0");
+    }
+
     // Validate Seastar-specific settings
     if (seastar.has("task_quota_ms")) {
         const std::string& raw = seastar.get("task_quota_ms");
@@ -308,6 +342,7 @@ TimestarConfig loadConfigFile(const std::string& path) {
     cfg.index = parsed.index;
     cfg.engine = parsed.engine;
     cfg.streaming = parsed.streaming;
+    cfg.docstore = parsed.docstore;
 
     // Parse [seastar] section manually
     cfg.seastar = parseSeastarSection(content);
@@ -503,6 +538,16 @@ void applyEnvironmentOverrides(TimestarConfig& cfg) {
     envU32("TIMESTAR_STREAMING_MAX_SUBSCRIPTIONS", cfg.streaming.max_subscriptions_per_shard);
     envU32("TIMESTAR_STREAMING_OUTPUT_QUEUE_SIZE", cfg.streaming.output_queue_size);
     envU32("TIMESTAR_STREAMING_HEARTBEAT_INTERVAL_SECONDS", cfg.streaming.heartbeat_interval_seconds);
+
+    // Document store
+    envBool("TIMESTAR_DOCSTORE_ENABLED", cfg.docstore.enabled);
+    envU64("TIMESTAR_DOCSTORE_WRITE_BUFFER_SIZE", cfg.docstore.write_buffer_size);
+    envU64("TIMESTAR_DOCSTORE_MAX_WAL_BYTES", cfg.docstore.max_wal_bytes);
+    envU64("TIMESTAR_DOCSTORE_BLOCK_CACHE_BYTES", cfg.docstore.block_cache_bytes);
+    envU64("TIMESTAR_DOCSTORE_MAX_ITEM_BYTES", cfg.docstore.max_item_bytes);
+    envU64("TIMESTAR_DOCSTORE_MAX_BODY_BYTES", cfg.docstore.max_body_bytes);
+    envString("TIMESTAR_DOCSTORE_WAL_SYNC_MODE", cfg.docstore.wal_sync_mode);
+    envString("TIMESTAR_DOCSTORE_INDEX_MODE", cfg.docstore.index_mode);
 
     // Seastar — these go into the string map
     auto envSeastar = [&](const char* envName, const char* key) {

@@ -14,6 +14,11 @@ include(GoogleTest)
 
 add_executable(timestar_index_crash_worker crash/index_crash_worker.cpp)
 target_link_libraries(timestar_index_crash_worker PRIVATE libtimestar)
+# The table store's: it serves requests through the protocol handler, so it
+# needs both halves of the libtimestar <-> proto_conv cycle.
+add_executable(timestar_table_crash_worker crash/table_crash_worker.cpp)
+target_link_libraries(timestar_table_crash_worker PRIVATE
+    "$<LINK_GROUP:RESCAN,libtimestar,libtimestar_proto_conv>" timestar_proto Seastar::seastar)
 
 # Collect test files from organized subdirectories
 file(GLOB_RECURSE UNIT_STORAGE_TESTS CONFIGURE_DEPENDS unit/storage/*.cpp)
@@ -22,6 +27,7 @@ file(GLOB_RECURSE UNIT_QUERY_TESTS CONFIGURE_DEPENDS unit/query/*.cpp)
 file(GLOB_RECURSE UNIT_INDEX_TESTS CONFIGURE_DEPENDS unit/index/*.cpp)
 list(FILTER UNIT_INDEX_TESTS EXCLUDE REGEX ".*/deprecated/.*")
 file(GLOB_RECURSE UNIT_HTTP_TESTS CONFIGURE_DEPENDS unit/http/*.cpp)
+file(GLOB_RECURSE UNIT_DOCSTORE_TESTS CONFIGURE_DEPENDS unit/docstore/*.cpp)
 # Stack-level property fuzzing (see docs/fuzzer_design.md). Seeded and bounded by
 # default so it runs as an ordinary unit test; TIMESTAR_FUZZ_SEED /
 # TIMESTAR_FUZZ_ITERATIONS widen it for nightly runs.
@@ -63,6 +69,7 @@ set(TEST_SRCS
     ${UNIT_ENCODING_TESTS}
     ${UNIT_QUERY_TESTS}
     ${UNIT_INDEX_TESTS}
+    ${UNIT_DOCSTORE_TESTS}
     ${UNIT_HTTP_TESTS}
     ${UNIT_FUZZ_TESTS}
     ${UNIT_CORE_TESTS}
@@ -118,8 +125,9 @@ add_executable(timestar_test ${TEST_SRCS})
 target_link_libraries(timestar_test libtimestar libtimestar_proto_conv timestar_proto gtest_main)
 target_include_directories(timestar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(timestar_test PRIVATE ${SOURCE_INSPECTION_DEFS})
-target_compile_definitions(timestar_test PRIVATE INDEX_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_index_crash_worker>")
-add_dependencies(timestar_test timestar_index_crash_worker)
+target_compile_definitions(timestar_test PRIVATE INDEX_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_index_crash_worker>"
+    TABLE_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_table_crash_worker>")
+add_dependencies(timestar_test timestar_index_crash_worker timestar_table_crash_worker)
 
 # Discover tests for CTest
 # DISCOVERY_TIMEOUT: the post-build discovery step runs the binary to list its
@@ -139,6 +147,7 @@ set(UNIT_TEST_SRCS
     ${UNIT_ENCODING_TESTS}
     ${UNIT_QUERY_TESTS}
     ${UNIT_INDEX_TESTS}
+    ${UNIT_DOCSTORE_TESTS}
     ${UNIT_HTTP_TESTS}
     ${UNIT_FUZZ_TESTS}
     ${UNIT_CORE_TESTS}
@@ -149,9 +158,32 @@ add_executable(timestar_unit_test ${UNIT_TEST_SRCS})
 target_link_libraries(timestar_unit_test libtimestar libtimestar_proto_conv timestar_proto gtest_main)
 target_include_directories(timestar_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(timestar_unit_test PRIVATE ${SOURCE_INSPECTION_DEFS})
-target_compile_definitions(timestar_unit_test PRIVATE INDEX_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_index_crash_worker>")
-add_dependencies(timestar_unit_test timestar_index_crash_worker)
+target_compile_definitions(timestar_unit_test PRIVATE INDEX_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_index_crash_worker>"
+    TABLE_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_table_crash_worker>")
+add_dependencies(timestar_unit_test timestar_index_crash_worker timestar_table_crash_worker)
+
 gtest_discover_tests(timestar_unit_test DISCOVERY_TIMEOUT 120)
+
+# Document store tests on their own: a small binary for working on
+# lib/docstore and the LSM store without rebuilding and relinking the whole
+# unit suite. The same sources are also part of timestar_unit_test and
+# timestar_test, which remain the suites of record.
+add_executable(timestar_docstore_test
+    main.cpp
+    ${UNIT_DOCSTORE_TESTS}
+    unit/index/lsm_store_test.cpp
+    unit/http/http_docstore_handlers_test.cpp
+)
+# libtimestar and libtimestar_proto_conv refer to each other; the big suites
+# happen to pull in every symbol through their own objects, this one does not.
+target_link_libraries(timestar_docstore_test
+    "$<LINK_GROUP:RESCAN,libtimestar,libtimestar_proto_conv>" timestar_proto gtest_main)
+target_include_directories(timestar_docstore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(timestar_docstore_test PRIVATE ${SOURCE_INSPECTION_DEFS})
+target_compile_definitions(timestar_docstore_test PRIVATE INDEX_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_index_crash_worker>"
+    TABLE_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_table_crash_worker>")
+
+add_dependencies(timestar_docstore_test timestar_index_crash_worker timestar_table_crash_worker)
 
 # Integration tests only
 if(INTEGRATION_TESTS)

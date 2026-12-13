@@ -35,6 +35,8 @@ public:
     // outValue is filled only for Live and only when non-null.
     enum class ProbeResult { Absent, Tombstone, Live };
     ProbeResult probe(std::string_view key, std::string* outValue = nullptr) const;
+    // Zero-copy view variant valid until the next mutation or suspension.
+    ProbeResult probeView(std::string_view key, std::string_view* outValue = nullptr) const;
 
     // Insert a tombstone for the key (marks it as deleted).
     void remove(std::string_view key);
@@ -58,6 +60,10 @@ public:
         void seekToFirst();
         void seek(std::string_view target);
         void next();
+        // Reverse iteration: position at the last key strictly below `bound`
+        // (the last key of all when `bound` is empty), then step backwards.
+        void seekBefore(std::string_view bound);
+        void prev();
 
         bool valid() const { return valid_; }
         std::string_view key() const { return it_->first; }

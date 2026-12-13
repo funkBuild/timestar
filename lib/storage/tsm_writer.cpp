@@ -538,16 +538,39 @@ void TSMWriter::writeIndexBlock(std::span<const uint64_t> timestamps, std::span<
     indexBlock.size = static_cast<uint32_t>(blockSize);
 
     const size_t n = values.size();
-    double sum = 0.0;
-    int64_t bmin = std::numeric_limits<int64_t>::max();
-    int64_t bmax = std::numeric_limits<int64_t>::min();
-    for (size_t i = 0; i < n; ++i) {
-        int64_t v = values[i];
+    const int64_t* vp = values.data();
+    double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+    int64_t min0 = std::numeric_limits<int64_t>::max();
+    int64_t min1 = min0, min2 = min0, min3 = min0;
+    int64_t max0 = std::numeric_limits<int64_t>::min();
+    int64_t max1 = max0, max2 = max0, max3 = max0;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const int64_t v0 = vp[i];
+        const int64_t v1 = vp[i + 1];
+        const int64_t v2 = vp[i + 2];
+        const int64_t v3 = vp[i + 3];
+        sum0 += static_cast<double>(v0);
+        sum1 += static_cast<double>(v1);
+        sum2 += static_cast<double>(v2);
+        sum3 += static_cast<double>(v3);
+        min0 = std::min(min0, v0);
+        min1 = std::min(min1, v1);
+        min2 = std::min(min2, v2);
+        min3 = std::min(min3, v3);
+        max0 = std::max(max0, v0);
+        max1 = std::max(max1, v1);
+        max2 = std::max(max2, v2);
+        max3 = std::max(max3, v3);
+    }
+    double sum = (sum0 + sum1) + (sum2 + sum3);
+    int64_t bmin = std::min(std::min(min0, min1), std::min(min2, min3));
+    int64_t bmax = std::max(std::max(max0, max1), std::max(max2, max3));
+    for (; i < n; ++i) {
+        const int64_t v = vp[i];
         sum += static_cast<double>(v);
-        if (v < bmin)
-            bmin = v;
-        if (v > bmax)
-            bmax = v;
+        bmin = std::min(bmin, v);
+        bmax = std::max(bmax, v);
     }
     indexBlock.blockSum = sum;
     indexBlock.blockMin = static_cast<double>(bmin);

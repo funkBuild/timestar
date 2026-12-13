@@ -180,6 +180,9 @@ Key config sections: `[server]`, `[storage]`, `[http]`, `[index]`, `[engine]`, `
 | GET | `/subscriptions` | [List active subscriptions](docs/api-streaming.md) |
 | PUT/GET/DELETE | `/retention` | [Retention and downsampling policies](docs/api-retention.md) |
 | GET | `/health` | [Health check](docs/api-health.md) |
+| GET/PUT/DELETE | `/kv/...` | [Keyed tables with conditional writes](docs/api-kv.md) (document store, off by default) |
+| POST/GET | `/docdb/...` | [Document collections, change feed, adaptive indexes](docs/api-docdb.md) (document store, off by default) |
+| POST | `/dynamodb[/{ns}]` | [DynamoDB protocol endpoint](docs/api-dynamodb.md): tables, indexes, transactions, TTL for existing DynamoDB clients (document store, off by default) |
 
 ## Query Language
 
@@ -208,7 +211,8 @@ timestar/
 │   │   ├── forecast/      Forecasting and STL decomposition
 │   │   └── transform/     SIMD-optimized transform functions
 │   ├── http/              HTTP API handlers
-│   ├── index/             Per-shard NativeIndex (custom LSM-tree metadata)
+│   ├── index/             Per-shard NativeIndex (custom LSM-tree metadata) and the LSM store it runs on
+│   ├── docstore/          Optional document store: keyed tables and document collections
 │   ├── functions/         Arithmetic, interpolation, smoothing functions
 │   ├── config/            TOML configuration
 │   ├── retention/         Retention policy enforcement
