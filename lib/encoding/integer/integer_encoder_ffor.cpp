@@ -48,30 +48,49 @@ void DoDZigZagEncodeAndMinMax(const uint64_t* HWY_RESTRICT base, uint64_t* HWY_R
     const hn::ScalableTag<uint64_t> du;
     const size_t N = hn::Lanes(du);
 
-    auto vmin = hn::Set(du, *min_out);
-    auto vmax = hn::Set(du, *max_out);
+    auto vmin0 = hn::Set(du, *min_out);
+    auto vmax0 = hn::Set(du, *max_out);
+    auto vmin1 = vmin0;
+    auto vmax1 = vmax0;
 
     size_t i = 0;
+    for (; i + 2 * N <= count; i += 2 * N) {
+        auto v0a = hn::LoadU(du, &base[i]);
+        auto v1a = hn::LoadU(du, &base[i + 1]);
+        auto v2a = hn::LoadU(du, &base[i + 2]);
+        auto v0b = hn::LoadU(du, &base[i + N]);
+        auto v1b = hn::LoadU(du, &base[i + N + 1]);
+        auto v2b = hn::LoadU(du, &base[i + N + 2]);
+
+        // dod = v2 + v0 - 2*v1 (wrap-around uint64_t == signed two's complement)
+        auto doda = hn::Sub(hn::Add(v2a, v0a), hn::ShiftLeft<1>(v1a));
+        auto dodb = hn::Sub(hn::Add(v2b, v0b), hn::ShiftLeft<1>(v1b));
+
+        auto xa = hn::BitCast(di, doda);
+        auto xb = hn::BitCast(di, dodb);
+        auto zza = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(xa), hn::ShiftRight<63>(xa)));
+        auto zzb = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(xb), hn::ShiftRight<63>(xb)));
+
+        hn::StoreU(zza, du, &out[i]);
+        hn::StoreU(zzb, du, &out[i + N]);
+
+        vmin0 = hn::Min(vmin0, zza);
+        vmax0 = hn::Max(vmax0, zza);
+        vmin1 = hn::Min(vmin1, zzb);
+        vmax1 = hn::Max(vmax1, zzb);
+    }
+    auto vmin = hn::Min(vmin0, vmin1);
+    auto vmax = hn::Max(vmax0, vmax1);
     for (; i + N <= count; i += N) {
-        // 3-point stencil loads (unaligned; overlapping windows of base)
         auto v0 = hn::LoadU(du, &base[i]);
         auto v1 = hn::LoadU(du, &base[i + 1]);
         auto v2 = hn::LoadU(du, &base[i + 2]);
 
-        // dod = (v2 - v1) - (v1 - v0)  — wrap-around == signed two's complement
-        auto dod = hn::Sub(hn::Sub(v2, v1), hn::Sub(v1, v0));
-
-        // ZigZag encode: (x << 1) ^ (x >> 63)
-        // ShiftRight on signed int64_t is arithmetic (sign-extending) in Highway.
+        auto dod = hn::Sub(hn::Add(v2, v0), hn::ShiftLeft<1>(v1));
         auto x = hn::BitCast(di, dod);
-        auto shifted = hn::ShiftLeft<1>(x);
-        auto sign = hn::ShiftRight<63>(x);
-        auto zz = hn::BitCast(du, hn::Xor(shifted, sign));
+        auto zz = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(x), hn::ShiftRight<63>(x)));
 
-        // Store zigzag-encoded values
         hn::StoreU(zz, du, &out[i]);
-
-        // Track unsigned min/max
         vmin = hn::Min(vmin, zz);
         vmax = hn::Max(vmax, zz);
     }
@@ -212,15 +231,22 @@ void encodeBlock(const uint64_t* values, size_t count, AlignedBuffer& buf, uint6
 
     uint8_t bw_full = bitsForRange(max_val - min_val);
 
-    // 2. Build per-value bit-width histogram (relative to min)
-    //    bw_hist[k] = count of values whose (value - min_val) needs exactly k bits.
-    //    kBlockSize == 1024 <= UINT16_MAX, so uint16_t halves stack/zeroing footprint.
+    // 2. Build per-value bit-width histogram (relative to min), 4x unrolled
+    //    to hide lzcnt/load latency.
     std::array<uint16_t, 65> bw_hist{};
-    for (size_t i = 0; i < count; ++i) {
-        uint64_t delta = values[i] - min_val;
-        // std::countl_zero is defined for 0 (returns 64), avoiding a branch.
-        uint8_t vbw = static_cast<uint8_t>(std::bit_width(delta));
-        bw_hist[vbw]++;
+    size_t hi = 0;
+    for (; hi + 4 <= count; hi += 4) {
+        const uint8_t b0 = static_cast<uint8_t>(std::bit_width(values[hi] - min_val));
+        const uint8_t b1 = static_cast<uint8_t>(std::bit_width(values[hi + 1] - min_val));
+        const uint8_t b2 = static_cast<uint8_t>(std::bit_width(values[hi + 2] - min_val));
+        const uint8_t b3 = static_cast<uint8_t>(std::bit_width(values[hi + 3] - min_val));
+        bw_hist[b0]++;
+        bw_hist[b1]++;
+        bw_hist[b2]++;
+        bw_hist[b3]++;
+    }
+    for (; hi < count; ++hi) {
+        bw_hist[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
     }
 
     // 3. Suffix sum: suffix[k] = number of values needing > k bits.

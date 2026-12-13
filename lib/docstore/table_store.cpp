@@ -48,16 +48,6 @@ std::string partitionOfItemKey(const TableSchema& schema, std::string_view key) 
     return std::string(key);
 }
 
-void appendOps(index::IndexWriteBatch& into, const index::IndexWriteBatch& from) {
-    for (const auto& op : from.ops()) {
-        if (op.type == index::IndexWriteBatch::OpType::Put) {
-            into.put(op.key, op.value);
-        } else {
-            into.remove(op.key);
-        }
-    }
-}
-
 std::vector<std::string> quotedPath(const std::string& attribute) {
     std::string quoted;
     appendJsonString(quoted, attribute);
@@ -118,7 +108,8 @@ const std::vector<std::string>& ttlPathFor(const TableSchema& schema, std::vecto
 
 TextEntry indexEntryFromText(const TableSchema& schema, const IndexDef& index, std::string_view payload,
                              std::string_view itemKey, std::string& out) {
-    out = indexPrefix(schema.id, index.id);
+    out.clear();
+    appendIndexPrefix(out, schema.id, index.id);
     std::vector<std::string> hashScratch;
     const auto& hashPath = !index.quotedHashPath.empty() ? index.quotedHashPath : (hashScratch = quotedPath(index.hash.name));
     TextEntry part = keyAttrFromText(index.hash, hashPath, payload, out);
@@ -582,6 +573,7 @@ bool TableStore::updateOnText(const WriteRequest& request, const TableSchema& sc
         changes = overflowChanges.data();
     }
     size_t changeCount = 0;
+    const auto& updateActions = request.update->actions();
     for (const auto& index : schema.indexes) {
         std::vector<std::string> hashScratch, rangeScratch;
         const auto& hashPath =
@@ -590,8 +582,16 @@ bool TableStore::updateOnText(const WriteRequest& request, const TableSchema& sc
                                     ? (!index.quotedRangePath.empty() ? index.quotedRangePath
                                                                       : (rangeScratch = quotedPath(index.range.name)))
                                     : rangeScratch;
-        const auto acceptable = [&](const KeyAttr& attr, const std::vector<std::string>& path) {
-            const raw::Value value = raw::lookup(payload, path);
+        bool indexTouched = false;
+        for (const auto& action : updateActions) {
+            const std::string& root = action.path.front().name;
+            if (root == index.hash.name || (index.hasRange && root == index.range.name)) {
+                indexTouched = true;
+                break;
+            }
+        }
+        const auto acceptable = [&](const KeyAttr& attr, const std::vector<std::string>& path, std::string_view doc) {
+            const raw::Value value = raw::lookup(doc, path);
             switch (value.kind) {
                 case raw::Kind::Missing:
                     return true;
@@ -603,7 +603,17 @@ bool TableStore::updateOnText(const WriteRequest& request, const TableSchema& sc
                     return false;
             }
         };
-        if (!acceptable(index.hash, hashPath) || (index.hasRange && !acceptable(index.range, rangePath))) {
+        if (!indexTouched) {
+            // None of the update's actions touched this index's key attributes,
+            // so before and after entries are guaranteed identical; only verify
+            // the existing attribute types remain valid for validateIndexKeys.
+            if (!acceptable(index.hash, hashPath, old) || (index.hasRange && !acceptable(index.range, rangePath, old))) {
+                return false;
+            }
+            continue;
+        }
+        if (!acceptable(index.hash, hashPath, payload) ||
+            (index.hasRange && !acceptable(index.range, rangePath, payload))) {
             return false;
         }
         EntryChange& change = changes[changeCount];
@@ -781,7 +791,18 @@ WriteOutcome TableStore::prepareFromRaw(const WriteRequest& request, const Table
         const bool keepOld =
             request.returnValues == ReturnValues::AllOld || request.returnValues == ReturnValues::UpdatedOld;
         if (!exists) {
-            updated = *request.keyAttributes;
+            if (request.keyAttributes) {
+                updated = *request.keyAttributes;
+            } else if (request.rawKeyAttrs) {
+                updated = AttrValue::ofMap();
+                updated.map.reserve(request.rawKeyCount);
+                for (size_t i = 0; i < request.rawKeyCount; ++i) {
+                    const auto& rk = request.rawKeyAttrs[i];
+                    AttrValue v = rk.type == AttrType::Number ? AttrValue::ofNumber(rk.number)
+                                                              : AttrValue::ofString(std::string(rk.text));
+                    updated.map.emplace_back(std::string(rk.name), std::move(v));
+                }
+            }
         } else if (keepOld) {
             updated = oldItem;
         } else {
@@ -822,35 +843,55 @@ WriteOutcome TableStore::prepareFromRaw(const WriteRequest& request, const Table
         batch.remove(key);
     }
 
-    size_t indexPosition = 0;
-    for (const auto& index : schema.indexes) {
-        std::optional<std::string> before;
-        if (!entriesBefore.empty()) {
-            before = std::move(entriesBefore[indexPosition]);
-        } else if (present) {
-            TextEntry verdict = TextEntry::Undecided;
-            if (!oldParsed) {
-                std::string entry;
-                verdict = indexEntryFromText(schema, index, view->payload, key, entry);
-                if (verdict == TextEntry::Some) {
-                    before = std::move(entry);
+    if (!schema.indexes.empty()) {
+        // prepareFromRaw is strictly synchronous (never yields), so reusing
+        // thread-local scratch strings avoids 2-4 heap allocs per PutItem
+        // overwrite when index entries are unchanged.
+        static thread_local std::string idxBeforeScratch;
+        static thread_local std::string idxAfterScratch;
+        size_t indexPosition = 0;
+        for (const auto& index : schema.indexes) {
+            bool hasBefore = false;
+            std::string_view beforeView;
+            std::optional<std::string> movedBefore;
+            if (!entriesBefore.empty()) {
+                movedBefore = std::move(entriesBefore[indexPosition]);
+                if (movedBefore) {
+                    hasBefore = true;
+                    beforeView = *movedBefore;
+                }
+            } else if (present) {
+                TextEntry verdict = TextEntry::Undecided;
+                if (!oldParsed) {
+                    verdict = indexEntryFromText(schema, index, view->payload, key, idxBeforeScratch);
+                    if (verdict == TextEntry::Some) {
+                        hasBefore = true;
+                        beforeView = idxBeforeScratch;
+                    }
+                }
+                if (verdict == TextEntry::Undecided) {
+                    parseOld();
+                    hasBefore = indexEntryKeyInto(schema, index, oldItem, key, idxBeforeScratch);
+                    if (hasBefore) {
+                        beforeView = idxBeforeScratch;
+                    }
                 }
             }
-            if (verdict == TextEntry::Undecided) {
-                parseOld();
-                before = indexEntryKey(schema, index, oldItem, key);
+            ++indexPosition;
+            const bool hasAfter = newItem && indexEntryKeyInto(schema, index, *newItem, key, idxAfterScratch);
+            if (hasBefore == hasAfter && (!hasBefore || beforeView == idxAfterScratch)) {
+                continue;
             }
-        }
-        ++indexPosition;
-        auto after = newItem ? indexEntryKey(schema, index, *newItem, key) : std::nullopt;
-        if (before == after) {
-            continue;
-        }
-        if (before) {
-            batch.remove(std::move(*before));
-        }
-        if (after) {
-            batch.put(std::move(*after), indexEntryValue(key));
+            if (hasBefore) {
+                if (movedBefore) {
+                    batch.remove(std::move(*movedBefore));
+                } else {
+                    batch.remove(std::string(beforeView));
+                }
+            }
+            if (hasAfter) {
+                batch.put(std::string(idxAfterScratch), indexEntryValue(key));
+            }
         }
     }
 
@@ -960,7 +1001,7 @@ seastar::future<WriteOutcome> TableStore::writeSlow(const WriteRequest& request,
     co_return out;
 }
 
-seastar::future<WriteOutcome> TableStore::write(const WriteRequest& request) {
+std::optional<seastar::future<WriteOutcome>> TableStore::tryWriteFast(const WriteRequest& request) {
     if (gate_.is_closed()) {
         return seastar::make_exception_future<WriteOutcome>(seastar::gate_closed_exception());
     }
@@ -973,43 +1014,177 @@ seastar::future<WriteOutcome> TableStore::write(const WriteRequest& request) {
     if (live->second.users->is_closed()) {
         return seastar::make_exception_future<WriteOutcome>(seastar::gate_closed_exception());
     }
-    // This shard's declaration, not the coordinator's: once an index has been
-    // installed here every write maintains it, whatever the sender knew.
-    const SchemaPtr& schema = live->second.schema;
-    auto users = live->second.users;
+    if (locks_.isLocked(request.key.partition)) {
+        return std::nullopt;
+    }
+    std::string_view rawVal;
+    bool rawFound = false;
+    if (!lsm_.tryGetView(request.key.key, rawVal, rawFound)) {
+        return std::nullopt;
+    }
+    const TableSchema& schema = *live->second.schema;
     ++stats_.writes;
-
-    auto lockFut = locks_.acquire(request.key.partition);
-    if (lockFut.available() && !lockFut.failed()) {
-        auto lock = lockFut.get();
-        std::string_view rawVal;
-        bool rawFound = false;
-        if (lsm_.tryGetView(request.key.key, rawVal, rawFound)) {
-            try {
-                index::IndexWriteBatch batch;
-                batch.reserve(1 + schema->indexes.size() * 2);
-                WriteOutcome out = prepareFromRaw(request, *schema, rawFound, rawVal, batch);
-                const bool wrote = out.status == WriteStatus::Ok && !batch.empty();
-                if (!wrote) {
-                    return seastar::make_ready_future<WriteOutcome>(std::move(out));
-                }
-                auto wbFut = lsm_.writeBatch(std::move(batch));
-                if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
-                    lock.release();
-                    return seastar::make_ready_future<WriteOutcome>(std::move(out));
-                }
-                return finishWriteSlow(std::move(users), std::move(lock), std::move(out), std::move(wbFut));
-            } catch (...) {
-                return seastar::make_exception_future<WriteOutcome>(std::current_exception());
+    try {
+        index::IndexWriteBatch batch;
+        batch.reserve(1 + schema.indexes.size() * 2);
+        WriteOutcome out = prepareFromRaw(request, schema, rawFound, rawVal, batch);
+        const bool wrote = out.status == WriteStatus::Ok && !batch.empty();
+        if (!wrote) {
+            return seastar::make_ready_future<WriteOutcome>(std::move(out));
+        }
+        auto wbFut = lsm_.writeBatch(std::move(batch));
+        if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+            return seastar::make_ready_future<WriteOutcome>(std::move(out));
+        }
+        // Only hold the partition lock while wbFut is pending; sync() runs after
+        // releasing the lock so concurrent writes to the same partition share rounds.
+        PartitionLocks::Holder lock;
+        if (!wbFut.available()) {
+            if (auto acquired = locks_.tryAcquire(request.key.partition)) {
+                lock = std::move(*acquired);
             }
         }
-        return writeSlow(request, schema, std::move(users),
-                         seastar::make_ready_future<PartitionLocks::Holder>(std::move(lock)));
+        return finishWriteSlow(live->second.users, std::move(lock), std::move(out), std::move(wbFut));
+    } catch (...) {
+        return seastar::make_exception_future<WriteOutcome>(std::current_exception());
     }
-    return writeSlow(request, schema, std::move(users), std::move(lockFut));
+}
+
+seastar::future<WriteOutcome> TableStore::write(const WriteRequest& request) {
+    if (auto fast = tryWriteFast(request)) {
+        return std::move(*fast);
+    }
+    const auto live = live_.find(request.schema->id);
+    if (live == live_.end()) {
+        WriteOutcome out;
+        out.status = WriteStatus::NoSuchTable;
+        return seastar::make_ready_future<WriteOutcome>(std::move(out));
+    }
+    ++stats_.writes;
+    auto lockFut = locks_.acquire(request.key.partition);
+    return writeSlow(request, live->second.schema, live->second.users, std::move(lockFut));
+}
+
+seastar::future<std::vector<WriteOutcome>> TableStore::finishBatchWriteSlow(
+    std::vector<seastar::lw_shared_ptr<seastar::gate>> users, std::vector<PartitionLocks::Holder> locks,
+    std::vector<WriteOutcome> outcomes, seastar::future<> wbFut) {
+    const auto hold = gate_.hold();
+    std::vector<seastar::gate::holder> holders;
+    holders.reserve(users.size());
+    for (auto& u : users) {
+        holders.push_back(u->hold());
+    }
+    {
+        auto heldLocks = std::move(locks);
+        co_await std::move(wbFut);
+    }
+    co_await sync();
+    co_return outcomes;
+}
+
+std::optional<seastar::future<std::vector<WriteOutcome>>> TableStore::tryBatchWriteFast(
+    const std::vector<const WriteRequest*>& requests) {
+    if (gate_.is_closed()) {
+        return seastar::make_exception_future<std::vector<WriteOutcome>>(seastar::gate_closed_exception());
+    }
+    if (requests.empty()) {
+        return seastar::make_ready_future<std::vector<WriteOutcome>>();
+    }
+    if (requests.size() > 25) {
+        return std::nullopt;
+    }
+    if (!locks_.empty()) {
+        for (const WriteRequest* req : requests) {
+            if (locks_.isLocked(req->key.partition)) {
+                return std::nullopt;
+            }
+        }
+    }
+    // Verify all tables and cache hits before mutating stats or returning.
+    struct ResolvedItem {
+        const Live* live = nullptr;
+        std::string_view rawVal;
+        bool rawFound = false;
+    };
+    std::array<ResolvedItem, 25> resolved;
+    size_t liveWrites = 0;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const WriteRequest& req = *requests[i];
+        const auto it = live_.find(req.schema->id);
+        if (it == live_.end()) {
+            resolved[i].live = nullptr;
+            continue;
+        }
+        if (it->second.users->is_closed()) {
+            return seastar::make_exception_future<std::vector<WriteOutcome>>(seastar::gate_closed_exception());
+        }
+        if (!lsm_.tryGetView(req.key.key, resolved[i].rawVal, resolved[i].rawFound)) {
+            return std::nullopt;
+        }
+        resolved[i].live = &it->second;
+        ++liveWrites;
+    }
+    stats_.writes += liveWrites;
+    try {
+        std::vector<WriteOutcome> outcomes(requests.size());
+        index::IndexWriteBatch batch;
+        batch.reserve(requests.size() * 2);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (!resolved[i].live) {
+                outcomes[i].status = WriteStatus::NoSuchTable;
+                continue;
+            }
+            const size_t mark = batch.count();
+            outcomes[i] =
+                prepareFromRaw(*requests[i], *resolved[i].live->schema, resolved[i].rawFound, resolved[i].rawVal, batch);
+            if (outcomes[i].status != WriteStatus::Ok) {
+                batch.truncate(mark);
+            }
+        }
+        if (batch.empty()) {
+            return seastar::make_ready_future<std::vector<WriteOutcome>>(std::move(outcomes));
+        }
+        auto wbFut = lsm_.writeBatch(std::move(batch));
+        if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+            return seastar::make_ready_future<std::vector<WriteOutcome>>(std::move(outcomes));
+        }
+        std::vector<PartitionLocks::Holder> heldLocks;
+        if (!wbFut.available()) {
+            std::array<std::string_view, 25> parts;
+            for (size_t i = 0; i < requests.size(); ++i) {
+                parts[i] = requests[i]->key.partition;
+            }
+            auto endIt = parts.begin() + static_cast<ptrdiff_t>(requests.size());
+            std::sort(parts.begin(), endIt);
+            endIt = std::unique(parts.begin(), endIt);
+            heldLocks.reserve(static_cast<size_t>(endIt - parts.begin()));
+            for (auto it = parts.begin(); it != endIt; ++it) {
+                if (auto acquired = locks_.tryAcquire(*it)) {
+                    heldLocks.push_back(std::move(*acquired));
+                }
+            }
+        }
+        std::vector<seastar::lw_shared_ptr<seastar::gate>> users;
+        users.reserve(liveWrites);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (resolved[i].live) {
+                users.push_back(resolved[i].live->users);
+            }
+        }
+        return finishBatchWriteSlow(std::move(users), std::move(heldLocks), std::move(outcomes), std::move(wbFut));
+    } catch (...) {
+        return seastar::make_exception_future<std::vector<WriteOutcome>>(std::current_exception());
+    }
 }
 
 seastar::future<std::vector<WriteOutcome>> TableStore::batchWrite(const std::vector<const WriteRequest*>& requests) {
+    if (auto fast = tryBatchWriteFast(requests)) {
+        return std::move(*fast);
+    }
+    return batchWriteSlow(requests);
+}
+
+seastar::future<std::vector<WriteOutcome>> TableStore::batchWriteSlow(const std::vector<const WriteRequest*>& requests) {
     const auto hold = gate_.hold();
     std::vector<WriteOutcome> outcomes(requests.size());
     if (requests.empty()) {
@@ -1062,7 +1237,7 @@ seastar::future<std::vector<WriteOutcome>> TableStore::batchWrite(const std::vec
                 outcomes[i] = co_await prepareSlow(req, *schema, one);
             }
             if (outcomes[i].status == WriteStatus::Ok && !one.empty()) {
-                appendOps(batch, one);
+                batch.appendMove(std::move(one));
             }
         }
         wrote = !batch.empty();
@@ -1076,7 +1251,138 @@ seastar::future<std::vector<WriteOutcome>> TableStore::batchWrite(const std::vec
     co_return outcomes;
 }
 
+seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::finishTransactSingleShardSlow(
+    std::vector<seastar::lw_shared_ptr<seastar::gate>> users, std::vector<PartitionLocks::Holder> locks,
+    std::vector<WriteOutcome> outcomes, seastar::future<> wbFut) {
+    const auto hold = gate_.hold();
+    std::vector<seastar::gate::holder> holders;
+    holders.reserve(users.size());
+    for (auto& u : users) {
+        holders.push_back(u->hold());
+    }
+    {
+        auto heldLocks = std::move(locks);
+        co_await std::move(wbFut);
+        // Keep partition locks until durable in "always" mode.
+        co_await sync();
+    }
+    co_return std::make_pair(true, std::move(outcomes));
+}
+
+std::optional<seastar::future<std::pair<bool, std::vector<WriteOutcome>>>> TableStore::tryTransactSingleShardFast(
+    const std::vector<std::string_view>& partitions, const std::vector<const WriteRequest*>& actions) {
+    if (gate_.is_closed()) {
+        return seastar::make_exception_future<std::pair<bool, std::vector<WriteOutcome>>>(
+            seastar::gate_closed_exception());
+    }
+    if (actions.size() > 16) {
+        return std::nullopt;
+    }
+    if (!locks_.empty()) {
+        for (std::string_view p : partitions) {
+            if (locks_.isLocked(p)) {
+                return std::nullopt;
+            }
+        }
+    }
+    struct ResolvedAction {
+        const Live* live = nullptr;
+        std::string_view rawVal;
+        bool rawFound = false;
+    };
+    std::array<ResolvedAction, 16> resolved;
+    for (size_t i = 0; i < actions.size(); ++i) {
+        const WriteRequest* action = actions[i];
+        const auto it = live_.find(action->schema->id);
+        if (it == live_.end()) {
+            resolved[i].live = nullptr;
+            continue;
+        }
+        if (it->second.users->is_closed()) {
+            return seastar::make_exception_future<std::pair<bool, std::vector<WriteOutcome>>>(
+                seastar::gate_closed_exception());
+        }
+        if (!lsm_.tryGetView(action->key.key, resolved[i].rawVal, resolved[i].rawFound)) {
+            return std::nullopt;
+        }
+        resolved[i].live = &it->second;
+    }
+    ++stats_.transactions;
+    try {
+        std::vector<WriteOutcome> outcomes;
+        outcomes.reserve(actions.size());
+        index::IndexWriteBatch batch;
+        batch.reserve(actions.size() * 2);
+        bool allOk = true;
+        for (size_t i = 0; i < actions.size(); ++i) {
+            if (!resolved[i].live) {
+                WriteOutcome out;
+                out.status = WriteStatus::NoSuchTable;
+                outcomes.push_back(std::move(out));
+                allOk = false;
+                continue;
+            }
+            const size_t mark = batch.count();
+            WriteOutcome out = prepareFromRaw(*actions[i], *resolved[i].live->schema, resolved[i].rawFound,
+                                              resolved[i].rawVal, batch);
+            if (out.status != WriteStatus::Ok) {
+                allOk = false;
+                batch.truncate(mark);
+            } else if (!allOk) {
+                batch.truncate(mark);
+            }
+            outcomes.push_back(std::move(out));
+        }
+        if (!allOk) {
+            return seastar::make_ready_future<std::pair<bool, std::vector<WriteOutcome>>>(
+                std::make_pair(false, std::move(outcomes)));
+        }
+        if (batch.empty()) {
+            return seastar::make_ready_future<std::pair<bool, std::vector<WriteOutcome>>>(
+                std::make_pair(true, std::move(outcomes)));
+        }
+        auto wbFut = lsm_.writeBatch(std::move(batch));
+        if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+            return seastar::make_ready_future<std::pair<bool, std::vector<WriteOutcome>>>(
+                std::make_pair(true, std::move(outcomes)));
+        }
+        std::vector<PartitionLocks::Holder> heldLocks;
+        heldLocks.reserve(partitions.size());
+        for (std::string_view p : partitions) {
+            if (auto acquired = locks_.tryAcquire(p)) {
+                heldLocks.push_back(std::move(*acquired));
+            }
+        }
+        std::vector<seastar::lw_shared_ptr<seastar::gate>> users;
+        users.reserve(actions.size());
+        for (size_t i = 0; i < actions.size(); ++i) {
+            if (resolved[i].live) {
+                users.push_back(resolved[i].live->users);
+            }
+        }
+        return finishTransactSingleShardSlow(std::move(users), std::move(heldLocks), std::move(outcomes),
+                                             std::move(wbFut));
+    } catch (...) {
+        return seastar::make_exception_future<std::pair<bool, std::vector<WriteOutcome>>>(std::current_exception());
+    }
+}
+
 seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::transactSingleShard(
+    const std::vector<std::string>& partitions, const std::vector<const WriteRequest*>& actions) {
+    if (actions.size() <= 16) {
+        std::vector<std::string_view> partViews;
+        partViews.reserve(partitions.size());
+        for (const auto& p : partitions) {
+            partViews.push_back(p);
+        }
+        if (auto fast = tryTransactSingleShardFast(partViews, actions)) {
+            return std::move(*fast);
+        }
+    }
+    return transactSingleShardSlow(partitions, actions);
+}
+
+seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::transactSingleShardSlow(
     const std::vector<std::string>& partitions, const std::vector<const WriteRequest*>& actions) {
     const auto hold = gate_.hold();
     std::vector<WriteOutcome> outcomes;
@@ -1121,7 +1427,7 @@ seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::transact
             if (out.status != WriteStatus::Ok) {
                 allOk = false;
             } else if (allOk && !one.empty()) {
-                appendOps(batch, one);
+                batch.appendMove(std::move(one));
             }
             outcomes.push_back(std::move(out));
         }
@@ -1140,7 +1446,153 @@ seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::transact
     co_return std::make_pair(committed, std::move(outcomes));
 }
 
+bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, ReadPage& page) {
+    // Only use the synchronous scan for bounded reads (e.g. Limit <= 256):
+    // unbounded multi-thousand-row scans may hit Seastar's preemption quota
+    // mid-scan and would otherwise discard work and restart on readSlow().
+    if (request.index || request.limit == 0 || request.limit > 256) {
+        return false;
+    }
+    if (gate_.is_closed()) {
+        throw seastar::gate_closed_exception();
+    }
+    const TableSchema& schema = *request.schema;
+    const auto live = live_.find(schema.id);
+    if (live == live_.end()) {
+        page.noSuchTable = true;
+        return true;
+    }
+    if (live->second.users->is_closed()) {
+        throw seastar::gate_closed_exception();
+    }
+
+    const bool hasTtl = !schema.ttlAttribute.empty();
+    std::vector<std::string> ttlScratch;
+    const std::vector<std::string>& ttlPath = hasTtl ? ttlPathFor(schema, ttlScratch) : ttlScratch;
+    const int64_t nowSeconds = hasTtl ? nowMs_() / 1000 : 0;
+
+    if (request.limit > 0) {
+        const size_t reserveCount = static_cast<size_t>(std::min<uint64_t>(request.limit, 1024));
+        page.entries.reserve(reserveCount);
+        if (request.wantItems) {
+            page.itemArena.reserve(std::min<size_t>(reserveCount * 320, 65536));
+        }
+    }
+
+    uint64_t evaluated = 0;
+    uint64_t bytes = 0;
+    uint64_t textFilters = 0;
+    uint64_t expiredSkipped = 0;
+
+    auto onRow = [&](std::string_view key, std::string_view value) -> bool {
+        const auto view = decodeValue(value);
+        if (!view) {
+            throw std::runtime_error("table store: malformed item envelope");
+        }
+        AttrValue item;
+        bool parsed = false;
+        auto parse = [&] {
+            if (!parsed) {
+                if (!parseStoredItem(view->payload, item)) {
+                    throw std::runtime_error("table store: stored item is not readable");
+                }
+                parsed = true;
+            }
+        };
+        std::optional<bool> filterVerdict;
+        if (forceParse_) {
+            parse();
+        } else if (request.filter) {
+            filterVerdict = request.filter->matchesText(view->payload);
+            if (filterVerdict) {
+                ++textFilters;
+            } else {
+                parse();
+            }
+        }
+        if (parsed) {
+            if (hasTtl && expired(schema, item)) {
+                ++expiredSkipped;
+                return true;
+            }
+        } else if (hasTtl) {
+            const auto ttl = raw::lookup(view->payload, ttlPath);
+            if (ttl.kind == raw::Kind::Number) {
+                const auto seconds = raw::numberValue(ttl);
+                if (seconds && ttlExpired(*seconds, nowSeconds)) {
+                    ++expiredSkipped;
+                    return true;
+                }
+            }
+        }
+
+        ++evaluated;
+        bytes += view->payload.size();
+        const bool matched = !request.filter || (filterVerdict ? *filterVerdict : request.filter->matches(item));
+        const bool hitLimit = (request.limit && evaluated >= request.limit) || bytes >= request.maxBytes;
+
+        if (compactUnmatched) {
+            if (matched) {
+                ReadEntry entry;
+                entry.matched = true;
+                entry.bytes = static_cast<uint32_t>(view->payload.size());
+                if (request.wantItems) {
+                    page.appendItem(entry, view->payload);
+                }
+                page.entries.push_back(std::move(entry));
+            }
+            if (hitLimit) {
+                page.more = true;
+                page.lastOrder.assign(key.substr(kItemOrderOffset));
+                return false;
+            }
+        } else {
+            ReadEntry entry;
+            entry.order.assign(key.substr(kItemOrderOffset));
+            entry.bytes = static_cast<uint32_t>(view->payload.size());
+            entry.matched = matched;
+            if (matched && request.wantItems) {
+                page.appendItem(entry, view->payload);
+            }
+            page.entries.push_back(std::move(entry));
+            if (hitLimit) {
+                page.more = true;
+                page.lastOrder = page.entries.back().order;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const bool done = request.reverse ? lsm_.tryScanRangeReverseSync(request.start, request.end, onRow)
+                                      : lsm_.tryScanRangeSync(request.start, request.end, onRow);
+    if (!done) {
+        page = ReadPage{};
+        return false;
+    }
+    ++stats_.reads;
+    stats_.textFilters += textFilters;
+    stats_.expiredSkipped += expiredSkipped;
+    page.scannedCount = evaluated;
+    stats_.itemsEvaluated += evaluated;
+    return true;
+}
+
 seastar::future<ReadPage> TableStore::read(const ReadRequest& request, bool compactUnmatched) {
+    if (!request.index) {
+        try {
+            ReadPage page;
+            if (tryReadSync(request, compactUnmatched, page)) {
+                return seastar::make_ready_future<ReadPage>(std::move(page));
+            }
+        } catch (...) {
+            return seastar::make_exception_future<ReadPage>(std::current_exception());
+        }
+    }
+    return readSlow(request, compactUnmatched);
+}
+
+seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool compactUnmatched) {
     const auto hold = gate_.hold();
     ReadPage page;
     const TableSchema& schema = *request.schema;
@@ -1483,10 +1935,10 @@ seastar::future<PrepareResult> TableStore::txnPrepare(uint64_t txn, const std::v
             if (again == txns_.end()) {
                 throw std::runtime_error("table store: transaction ended while being prepared");
             }
-            appendOps(again->second->batch, one);
             StagedWrite staged;
             staged.vshard = action->key.vshard;
             one.serializeTo(staged.batch);
+            again->second->batch.appendMove(std::move(one));
             result.staged.push_back(std::move(staged));
         }
         result.outcomes.push_back(std::move(out));

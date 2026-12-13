@@ -57,5 +57,10 @@ enum class ItemPlacement : uint8_t { PutItem, BatchWriteItem, TransactWriteItems
 // nothing was lifted or the body is not a shape this is sure of: use the body
 // itself then. The rest is not validated: parse it.
 bool liftItems(std::string_view body, ItemPlacement placement, LiftedItems& lifted);
+// Overload that recycles LiftedItem stored/attributes heap buffers from `pool`
+// (avoiding per-item allocations on hot PutItem/BatchWriteItem/Transact paths).
+bool liftItems(std::string_view body, ItemPlacement placement, LiftedItems& lifted, std::vector<LiftedItem>& pool);
+// Returns `lifted.items` buffers to `pool` (capping pool size and per-buffer capacity).
+void recycleLiftedItems(LiftedItems& lifted, std::vector<LiftedItem>& pool);
 
 }  // namespace timestar::docstore::table

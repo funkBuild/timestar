@@ -445,6 +445,53 @@ std::expected<ItemKey, std::string> itemKeyFrom(const TableSchema& schema, const
     return out;
 }
 
+bool tryBuildItemKeyFromMap(const TableSchema& schema, const AttrValue& map, ItemKey& out) {
+    auto check = [&](const KeyAttr& attr, size_t maxBytes) -> const AttrValue* {
+        const AttrValue* value = map.find(attr.name);
+        if (!value || value->type != attrTypeOf(attr.type)) {
+            return nullptr;
+        }
+        if (attr.type != KeyType::Number) {
+            const bool binary = attr.type == KeyType::Binary;
+            if (value->text.empty() || (binary ? base64DecodedSize(value->text) : value->text.size()) > maxBytes) {
+                return nullptr;
+            }
+        }
+        return value;
+    };
+    const AttrValue* hashValue = check(schema.hash, kMaxHashKeyBytes);
+    if (!hashValue) {
+        return false;
+    }
+    const AttrValue* rangeVal = nullptr;
+    if (schema.hasRange) {
+        rangeVal = check(schema.range, kMaxRangeKeyBytes);
+        if (!rangeVal) {
+            return false;
+        }
+    }
+    if (hashValue->type == AttrType::String) {
+        out.vshard = vshardOf(schema.ns, hashValue->text);
+    } else {
+        out.vshard = vshardOf(schema.ns, routingText(*hashValue));
+    }
+    out.partition.clear();
+    out.partition.reserve(7 + estimatedKeyAttrBytes(schema.hash, *hashValue, true));
+    out.partition.push_back(kTagItem);
+    putU32(out.partition, schema.id);
+    putU16(out.partition, out.vshard);
+    (void)appendEncodedKeyAttr(out.partition, schema.hash, *hashValue, true);
+    if (!schema.hasRange) {
+        out.key.assign(out.partition);
+        return true;
+    }
+    out.key.clear();
+    out.key.reserve(out.partition.size() + estimatedKeyAttrBytes(schema.range, *rangeVal, false));
+    out.key.append(out.partition);
+    (void)appendEncodedKeyAttr(out.key, schema.range, *rangeVal, false);
+    return true;
+}
+
 bool tryBuildItemKey(const TableSchema& schema, const RawKeyAttr* attrs, size_t count, bool needPartition,
                      ItemKey& out) {
     const size_t expected = schema.hasRange ? 2u : 1u;
@@ -618,30 +665,49 @@ std::optional<std::string> validateIndexKeys(const TableSchema& schema, const At
     return std::nullopt;
 }
 
-std::optional<std::string> indexEntryKey(const TableSchema& schema, const IndexDef& index, const AttrValue& item,
-                                         std::string_view itemKey) {
+void appendIndexPrefix(std::string& out, uint32_t tableId, uint8_t indexId) {
+    out.push_back(kTagIndex);
+    putU32(out, tableId);
+    out.push_back(static_cast<char>(indexId));
+}
+
+bool indexEntryKeyInto(const TableSchema& schema, const IndexDef& index, const AttrValue& item,
+                       std::string_view itemKey, std::string& out) {
     const AttrValue* hashValue = item.find(index.hash.name);
     if (!hashValue) {
-        return std::nullopt;
+        return false;
     }
-    auto hashBytes = encodeKeyAttr(index.hash, *hashValue, true);
-    if (!hashBytes) {
-        return std::nullopt;
-    }
-    std::string key = indexPrefix(schema.id, index.id);
-    key.append(*hashBytes);
+    const AttrValue* rangeValue = nullptr;
     if (index.hasRange) {
-        const AttrValue* rangeValue = item.find(index.range.name);
+        rangeValue = item.find(index.range.name);
         if (!rangeValue) {
-            return std::nullopt;
+            return false;
         }
-        auto rangeBytes = encodeKeyAttr(index.range, *rangeValue, true);
-        if (!rangeBytes) {
-            return std::nullopt;
-        }
-        key.append(*rangeBytes);
     }
-    key.append(itemKey.substr(kItemOrderOffset));
+    out.clear();
+    const size_t est = 6 + estimatedKeyAttrBytes(index.hash, *hashValue, true) +
+                       (rangeValue ? estimatedKeyAttrBytes(index.range, *rangeValue, true) : 0) +
+                       (itemKey.size() > kItemOrderOffset ? itemKey.size() - kItemOrderOffset : 0);
+    out.reserve(est);
+    appendIndexPrefix(out, schema.id, index.id);
+    if (!appendEncodedKeyAttr(out, index.hash, *hashValue, true)) {
+        out.clear();
+        return false;
+    }
+    if (rangeValue && !appendEncodedKeyAttr(out, index.range, *rangeValue, true)) {
+        out.clear();
+        return false;
+    }
+    out.append(itemKey.substr(kItemOrderOffset));
+    return true;
+}
+
+std::optional<std::string> indexEntryKey(const TableSchema& schema, const IndexDef& index, const AttrValue& item,
+                                         std::string_view itemKey) {
+    std::string key;
+    if (!indexEntryKeyInto(schema, index, item, itemKey, key)) {
+        return std::nullopt;
+    }
     return key;
 }
 

@@ -3,83 +3,124 @@
 namespace timestar::index {
 
 void MemTable::put(std::string_view key, std::string_view value) {
-    // Use lower_bound + emplace_hint for O(1) amortized insertion when
-    // keys arrive in sorted or nearly-sorted order (common in batch inserts).
-    auto it = entries_.lower_bound(key);
-    if (it != entries_.end() && it->first == key) {
-        // Update existing entry
-        size_t oldSize = it->second ? it->second->size() : 0;
+    // O(1) overwrite fast path via hash index (avoids RB-tree traversal).
+    if (auto hit = hashIndex_.find(key); hit != hashIndex_.end()) {
+        auto& slot = *hit->second;
+        const size_t oldSize = slot ? slot->size() : 0;
         approxMemory_ -= oldSize;
         approxMemory_ += value.size();
-        if (it->second) {
-            // Rewriting a value of about the same size (the usual overwrite)
-            // reuses its buffer instead of allocating one and freeing one.
-            it->second->assign(value);
+        if (slot) {
+            slot->assign(value);
         } else {
-            it->second = std::string(value);
+            slot.emplace(value);
         }
-    } else {
-        // Insert new entry with position hint
-        entries_.emplace_hint(it, std::string(key), std::string(value));
+        return;
+    }
+
+    auto [it, inserted] = entries_.emplace(std::string(key), std::string(value));
+    if (inserted) {
+        hashIndex_.emplace(std::string_view(it->first), &it->second);
         approxMemory_ += key.size() + value.size() + 80;
     }
 }
 
+void MemTable::putMove(std::string&& key, std::string&& value) {
+    if (auto hit = hashIndex_.find(std::string_view(key)); hit != hashIndex_.end()) {
+        auto& slot = *hit->second;
+        const size_t oldSize = slot ? slot->size() : 0;
+        approxMemory_ -= oldSize;
+        approxMemory_ += value.size();
+        // Move-assign directly: avoids copying multi-KB values on overwrite.
+        slot = std::move(value);
+        return;
+    }
+
+    const size_t keyLen = key.size();
+    const size_t valLen = value.size();
+    auto [it, inserted] = entries_.emplace(std::move(key), std::move(value));
+    if (inserted) {
+        hashIndex_.emplace(std::string_view(it->first), &it->second);
+        approxMemory_ += keyLen + valLen + 80;
+    }
+}
+
 std::optional<std::string_view> MemTable::get(std::string_view key) const {
-    auto it = entries_.find(key);
-    if (it == entries_.end()) {
+    auto it = hashIndex_.find(key);
+    if (it == hashIndex_.end()) {
         return std::nullopt;
     }
-    if (!it->second) {
+    const auto& slot = *it->second;
+    if (!slot) {
         // Tombstone
         return std::nullopt;
     }
-    return std::string_view(*it->second);
+    return std::string_view(*slot);
 }
 
 void MemTable::remove(std::string_view key) {
-    auto it = entries_.lower_bound(key);
-    if (it != entries_.end() && it->first == key) {
-        size_t oldSize = it->second ? it->second->size() : 0;
+    if (auto hit = hashIndex_.find(key); hit != hashIndex_.end()) {
+        auto& slot = *hit->second;
+        const size_t oldSize = slot ? slot->size() : 0;
         approxMemory_ -= oldSize;
-        it->second = std::nullopt;
-    } else {
-        entries_.emplace_hint(it, std::string(key), std::nullopt);
+        slot = std::nullopt;
+        return;
+    }
+    auto [it, inserted] = entries_.emplace(std::string(key), std::nullopt);
+    if (inserted) {
+        hashIndex_.emplace(std::string_view(it->first), &it->second);
         approxMemory_ += key.size() + 80;
     }
 }
 
+void MemTable::removeMove(std::string&& key) {
+    if (auto hit = hashIndex_.find(std::string_view(key)); hit != hashIndex_.end()) {
+        auto& slot = *hit->second;
+        const size_t oldSize = slot ? slot->size() : 0;
+        approxMemory_ -= oldSize;
+        slot = std::nullopt;
+        return;
+    }
+    const size_t keyLen = key.size();
+    auto [it, inserted] = entries_.emplace(std::move(key), std::nullopt);
+    if (inserted) {
+        hashIndex_.emplace(std::string_view(it->first), &it->second);
+        approxMemory_ += keyLen + 80;
+    }
+}
+
 MemTable::ProbeResult MemTable::probe(std::string_view key, std::string* outValue) const {
-    auto it = entries_.find(key);
-    if (it == entries_.end()) {
+    auto it = hashIndex_.find(key);
+    if (it == hashIndex_.end()) {
         return ProbeResult::Absent;
     }
-    if (!it->second) {
+    const auto& slot = *it->second;
+    if (!slot) {
         return ProbeResult::Tombstone;
     }
     if (outValue) {
-        *outValue = *it->second;
+        *outValue = *slot;
     }
     return ProbeResult::Live;
 }
 
 MemTable::ProbeResult MemTable::probeView(std::string_view key, std::string_view* outValue) const {
-    auto it = entries_.find(key);
-    if (it == entries_.end()) {
+    auto it = hashIndex_.find(key);
+    if (it == hashIndex_.end()) {
         return ProbeResult::Absent;
     }
-    if (!it->second) {
+    const auto& slot = *it->second;
+    if (!slot) {
         return ProbeResult::Tombstone;
     }
     if (outValue) {
-        *outValue = *it->second;
+        *outValue = *slot;
     }
     return ProbeResult::Live;
 }
 
 bool MemTable::isTombstone(std::string_view key) const {
-    auto it = entries_.find(key);
-    return it != entries_.end() && !it->second;
+    auto it = hashIndex_.find(key);
+    return it != hashIndex_.end() && !(*it->second);
 }
 
 MemTable::Iterator MemTable::newIterator() const {

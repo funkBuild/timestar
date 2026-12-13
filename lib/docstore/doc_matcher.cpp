@@ -166,6 +166,35 @@ std::expected<Matcher, std::string> Matcher::compile(const Json& query) {
         return std::unexpected("A query is an object");
     }
     Matcher m;
+    // Fast path for single-key {"id": "<string>"} or {"id": {"$eq": "<string>"}}:
+    // skips allocating conditions_, segments, quotedSegments, and duplicate strings.
+    if (obj->size() == 1) {
+        const auto& [key, cond] = *obj->begin();
+        if (key == "id") {
+            const std::string* idStr = cond.get_if<std::string>();
+            if (!idStr) {
+                if (const auto* ops = cond.get_if<JsonObject>(); ops && ops->size() == 1) {
+                    const auto& [opName, operand] = *ops->begin();
+                    if (opName == "$eq") {
+                        idStr = operand.get_if<std::string>();
+                    }
+                }
+            }
+            if (idStr) {
+                bool plain = true;
+                for (unsigned char ch : *idStr) {
+                    if (ch < 0x20 || ch == '"' || ch == '\\') {
+                        plain = false;
+                        break;
+                    }
+                }
+                m.pinnedId_ = *idStr;
+                m.pinnedIdOnly_ = true;
+                m.pinnedIdPlain_ = plain;
+                return m;
+            }
+        }
+    }
     m.conditions_.reserve(obj->size());
     for (const auto& [key, cond] : *obj) {
         if (!key.empty() && key[0] == '$') {
@@ -311,6 +340,18 @@ bool Matcher::evalCondition(const Condition& c, const Json& doc) {
 }
 
 bool Matcher::matches(const Json& doc) const {
+    if (pinnedIdOnly_) {
+        const auto* obj = doc.get_if<JsonObject>();
+        if (!obj) {
+            return false;
+        }
+        auto it = obj->find(std::string_view("id"));
+        if (it == obj->end()) {
+            return false;
+        }
+        const auto* s = it->second.get_if<std::string>();
+        return s != nullptr && *s == *pinnedId_;
+    }
     for (const auto& c : conditions_) {
         if (!evalCondition(c, doc)) {
             return false;
@@ -320,6 +361,9 @@ bool Matcher::matches(const Json& doc) const {
 }
 
 bool Matcher::conditionMatches(size_t i, const Json& doc) const {
+    if (pinnedIdOnly_) {
+        return matches(doc);
+    }
     return evalCondition(conditions_[i], doc);
 }
 
@@ -460,6 +504,25 @@ std::optional<bool> Matcher::evalConditionRaw(const Condition& c, std::string_vi
 }
 
 std::optional<bool> Matcher::matchesRaw(std::string_view json) const {
+    if (pinnedIdOnly_) {
+        static const std::vector<std::string> kQuotedId = {"\"id\""};
+        const raw::Value found = raw::lookup(json, kQuotedId);
+        if (found.kind == RawKind::Unsupported) {
+            return std::nullopt;
+        }
+        if (found.kind != RawKind::String) {
+            return false;
+        }
+        if (pinnedIdPlain_) {
+            return found.text == *pinnedId_;
+        }
+        std::string unescaped;
+        const auto bytes = raw::stringBytes(found, unescaped);
+        if (!bytes) {
+            return std::nullopt;
+        }
+        return *bytes == *pinnedId_;
+    }
     if (!rawCapable_) {
         return std::nullopt;
     }
@@ -476,6 +539,9 @@ std::optional<bool> Matcher::matchesRaw(std::string_view json) const {
 }
 
 std::optional<bool> Matcher::conditionMatchesRaw(size_t i, std::string_view json) const {
+    if (pinnedIdOnly_) {
+        return matchesRaw(json);
+    }
     return evalConditionRaw(conditions_[i], json);
 }
 

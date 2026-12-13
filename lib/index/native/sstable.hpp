@@ -201,6 +201,11 @@ public:
         seastar::future<> seek(std::string_view target);
         seastar::future<> seekToFirst();
         seastar::future<> next();
+        // Synchronous cache-hit variants. Return true when resolved from
+        // BlockCache (or EOF), false without side effects on a cache miss.
+        bool trySeek(std::string_view target);
+        bool trySeekToFirst();
+        bool tryNextCached();
         // next() without a coroutine, for the nine hundred and ninety-odd
         // steps in a thousand that stay inside the current block. False means
         // nothing was done: the next entry is in another block, call next().
@@ -255,6 +260,7 @@ public:
         // Position at the last key strictly below `bound` (the last key of the
         // file when `bound` is empty).
         seastar::future<> seekBefore(std::string_view bound);
+        bool trySeekBefore(std::string_view bound);
         seastar::future<> prev();
         // Synchronous reverse step when the previous entry is in this block or
         // in an earlier cached block. Returns false only on a block-cache miss

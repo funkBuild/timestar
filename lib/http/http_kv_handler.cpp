@@ -110,8 +110,18 @@ void parseCondition(const seastar::http::request& req, bool allowIfAbsent, Parse
     }
 }
 
+void appendU64(std::string& out, uint64_t v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(ptr - buf));
+}
+
 void setEtag(seastar::http::reply& rep, uint64_t rev) {
-    rep._headers["ETag"] = "\"" + std::to_string(rev) + "\"";
+    char buf[36];
+    buf[0] = '"';
+    auto [ptr, ec] = std::to_chars(buf + 1, buf + sizeof(buf) - 1, rev);
+    *ptr++ = '"';
+    rep._headers["ETag"] = seastar::sstring(buf, static_cast<size_t>(ptr - buf));
 }
 
 bool isJsonContentType(std::string_view contentType) {
@@ -266,9 +276,12 @@ seastar::future<HttpKvHandler::Reply> HttpKvHandler::putItem(ItemAddr addr, std:
         co_return rep;
     }
     setEtag(*rep, result.rev);
-    replyJson(*rep, result.existed ? status_type::ok : status_type::created,
-              std::string(R"({"status":"success","rev":)") + std::to_string(result.rev) +
-                  (result.existed ? R"(,"created":false})" : R"(,"created":true})"));
+    std::string out;
+    out.reserve(64);
+    out.append(R"({"status":"success","rev":)");
+    appendU64(out, result.rev);
+    out.append(result.existed ? R"(,"created":false})" : R"(,"created":true})");
+    replyJson(*rep, result.existed ? status_type::ok : status_type::created, std::move(out));
     co_return rep;
 }
 
@@ -329,7 +342,7 @@ seastar::future<HttpKvHandler::Reply> HttpKvHandler::listItems(ItemAddr addr,
         out.append(R"({"sortKey":)");
         timestar::docstore::appendJsonString(out, item.sortKey);
         out.append(R"(,"rev":)");
-        out.append(std::to_string(item.rev));
+        appendU64(out, item.rev);
         if (item.format == ValueFormat::JsonDoc) {
             out.append(R"(,"value":)");
             out.append(item.payload);
@@ -341,7 +354,7 @@ seastar::future<HttpKvHandler::Reply> HttpKvHandler::listItems(ItemAddr addr,
         out.push_back('}');
     }
     out.append(R"(],"count":)");
-    out.append(std::to_string(page.items.size()));
+    appendU64(out, page.items.size());
     if (page.more && !page.items.empty()) {
         out.append(R"(,"next":)");
         timestar::docstore::appendJsonString(out, page.items.back().sortKey);

@@ -11,6 +11,7 @@
 #include <tsl/robin_map.h>
 
 #include <memory>
+#include <optional>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
@@ -93,6 +94,40 @@ public:
             return seastar::make_ready_future<Holder>(Holder(this, std::move(entry), std::move(*units)));
         }
         return acquireSlow(std::move(entry));
+    }
+
+    // True if no partition is currently locked or queued on this shard.
+    bool empty() const noexcept { return map_.empty(); }
+
+    // True if `partitionPrefix` currently has a holder or queued waiter.
+    bool isLocked(std::string_view partitionPrefix) const noexcept {
+        return !map_.empty() && map_.contains(partitionPrefix);
+    }
+
+    // Non-blocking lock acquisition: returns Holder immediately if uncontended,
+    // or nullopt without inserting/queuing when contended.
+    std::optional<Holder> tryAcquire(std::string_view partitionPrefix) {
+        if (auto it = map_.find(partitionPrefix); it != map_.end()) {
+            auto& entry = it->second;
+            if (auto units = seastar::try_get_units(entry->sem, 1)) {
+                ++entry->users;
+                return Holder(this, entry, std::move(*units));
+            }
+            return std::nullopt;
+        }
+        seastar::lw_shared_ptr<Entry> entry;
+        if (!freeEntries_.empty()) {
+            entry = std::move(freeEntries_.back());
+            freeEntries_.pop_back();
+            entry->key.assign(partitionPrefix);
+        } else {
+            entry = seastar::make_lw_shared<Entry>();
+            entry->key.assign(partitionPrefix);
+        }
+        map_.emplace(std::string_view(entry->key), entry);
+        ++entry->users;
+        auto units = seastar::try_get_units(entry->sem, 1);
+        return Holder(this, std::move(entry), std::move(*units));
     }
 
     // Partitions currently locked or queued for (tests, metrics).

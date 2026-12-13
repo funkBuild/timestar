@@ -292,6 +292,20 @@ private:
     std::optional<std::string> checkAddr(const ItemAddr& addr, bool requireTable) const;
     static std::optional<Item> finishGet(std::optional<std::string> stored);
     seastar::future<std::optional<Item>> getSlow(seastar::future<std::optional<std::string>> fut);
+    seastar::future<WriteResult> finishWriteResultSlow(PartitionLocks::Holder lock, WriteResult result,
+                                                       seastar::future<> wbFut);
+    seastar::future<WriteResult> putSlow(ItemAddr addr, ValueFormat format, std::string_view payload,
+                                         Condition condition);
+    seastar::future<WriteResult> removeSlow(ItemAddr addr, Condition condition);
+    seastar::future<RangePage> rangeSlow(std::string_view ns, std::string_view partition, std::string_view table,
+                                         std::string_view sortKeyPrefix, std::optional<std::string> after,
+                                         uint64_t limitItems, uint64_t limitBytes);
+    seastar::future<DocWriteResult> finishDocWriteSlow(PartitionLocks::Holder lock, DocWriteResult result,
+                                                       seastar::future<> wbFut);
+    seastar::future<DocWriteResult> insertDocumentsSlow(std::string_view ns, std::string_view collection,
+                                                        std::string_view body);
+    seastar::future<DocWriteResult> updateDocumentsSlow(std::string_view ns, std::string_view collection,
+                                                        const Matcher& matcher, const Updater& updater);
     QueryPage finishPinnedQuery(const Matcher& matcher, std::optional<std::string> stored);
     seastar::future<QueryPage> queryPinnedSlow(const Matcher& matcher,
                                                seastar::future<std::optional<std::string>> fut);

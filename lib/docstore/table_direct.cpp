@@ -620,8 +620,8 @@ const char* skipRequestValue(const char* p, const char* end) {
 // Walks a request body once, from the root to each put's Item.
 class ItemLifter {
 public:
-    ItemLifter(std::string_view body, LiftedItems& lifted)
-        : p_(body.data()), end_(body.data() + body.size()), copied_(p_), lifted_(lifted) {}
+    ItemLifter(std::string_view body, LiftedItems& lifted, std::vector<LiftedItem>* pool = nullptr)
+        : p_(body.data()), end_(body.data() + body.size()), copied_(p_), lifted_(lifted), pool_(pool) {}
 
     bool run(ItemPlacement placement) {
         skipSpace();
@@ -773,7 +773,14 @@ private:
         }
         const auto remaining = static_cast<size_t>(end_ - p_);
         LiftedItem one;
-        one.attributes.reserve(8);
+        if (pool_ && !pool_->empty()) {
+            one = std::move(pool_->back());
+            pool_->pop_back();
+            one.stored.clear();
+            one.attributes.clear();
+        } else {
+            one.attributes.reserve(8);
+        }
         bool ok = false;
         const char* itemEnd = nullptr;
         {
@@ -784,6 +791,11 @@ private:
             itemEnd = writer.p();
         }
         if (!ok) {
+            if (pool_ && pool_->size() < 32 && one.stored.capacity() <= 512 * 1024) {
+                one.stored.clear();
+                one.attributes.clear();
+                pool_->push_back(std::move(one));
+            }
             return skip();  // stays in the rest, for the general route
         }
         guess_ = one.stored.size() + one.stored.size() / 8;
@@ -801,6 +813,7 @@ private:
     const char* end_;
     const char* copied_;  // the body up to here is in `rest`, with the items replaced
     LiftedItems& lifted_;
+    std::vector<LiftedItem>* pool_ = nullptr;
     size_t guess_ = 8192;
 };
 
@@ -808,6 +821,27 @@ private:
 
 bool liftItems(std::string_view body, ItemPlacement placement, LiftedItems& lifted) {
     return ItemLifter(body, lifted).run(placement);
+}
+
+bool liftItems(std::string_view body, ItemPlacement placement, LiftedItems& lifted, std::vector<LiftedItem>& pool) {
+    lifted.rest.clear();
+    lifted.items.clear();
+    return ItemLifter(body, lifted, &pool).run(placement);
+}
+
+void recycleLiftedItems(LiftedItems& lifted, std::vector<LiftedItem>& pool) {
+    for (auto& item : lifted.items) {
+        if (pool.size() >= 32) {
+            break;
+        }
+        if (item.stored.capacity() <= 512 * 1024) {
+            item.stored.clear();
+            item.attributes.clear();
+            pool.push_back(std::move(item));
+        }
+    }
+    lifted.items.clear();
+    lifted.rest.clear();
 }
 
 }  // namespace timestar::docstore::table

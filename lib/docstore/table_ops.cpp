@@ -296,6 +296,7 @@ seastar::future<std::vector<std::optional<std::string>>> TableOps::batchGet(
         std::vector<size_t> positions;
     };
     std::vector<ShardGroup> groups;
+    groups.reserve(timestar::shardCount());
     for (size_t i = 0; i < keys.size(); ++i) {
         const unsigned s = shardOf(*keys[i].second);
         auto it = std::find_if(groups.begin(), groups.end(), [s](const ShardGroup& g) { return g.shard == s; });
@@ -341,6 +342,7 @@ seastar::future<std::vector<WriteOutcome>> TableOps::batchWrite(const std::vecto
         std::vector<size_t> positions;
     };
     std::vector<ShardGroup> groups;
+    groups.reserve(timestar::shardCount());
     for (size_t i = 0; i < requests.size(); ++i) {
         const unsigned s = shardOf(requests[i]->key);
         auto it = std::find_if(groups.begin(), groups.end(), [s](const ShardGroup& g) { return g.shard == s; });
@@ -473,18 +475,31 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
 
 seastar::future<TransactResult> TableOps::transact(const std::vector<WriteRequest>& actions) {
     struct ShardPlan {
+        unsigned shard = 0;
         std::vector<std::string> partitions;
         std::vector<const WriteRequest*> actions;
         std::vector<size_t> positions;
     };
-    std::map<unsigned, ShardPlan> shards;
+    std::vector<ShardPlan> shards;
+    shards.reserve(std::min<size_t>(actions.size(), timestar::shardCount()));
     for (size_t i = 0; i < actions.size(); ++i) {
-        auto& plan = shards[shardOf(actions[i].key)];
-        plan.partitions.push_back(actions[i].key.partition);
-        plan.actions.push_back(&actions[i]);
-        plan.positions.push_back(i);
+        const unsigned s = shardOf(actions[i].key);
+        auto it = std::find_if(shards.begin(), shards.end(), [s](const ShardPlan& p) { return p.shard == s; });
+        if (it == shards.end()) {
+            shards.push_back(ShardPlan{s, {}, {}, {}});
+            it = shards.end() - 1;
+            it->partitions.reserve(actions.size());
+            it->actions.reserve(actions.size());
+            it->positions.reserve(actions.size());
+        }
+        it->partitions.push_back(actions[i].key.partition);
+        it->actions.push_back(&actions[i]);
+        it->positions.push_back(i);
     }
-    for (auto& [shard, plan] : shards) {
+    if (shards.size() > 1) {
+        std::sort(shards.begin(), shards.end(), [](const ShardPlan& a, const ShardPlan& b) { return a.shard < b.shard; });
+    }
+    for (auto& plan : shards) {
         std::sort(plan.partitions.begin(), plan.partitions.end());
         plan.partitions.erase(std::unique(plan.partitions.begin(), plan.partitions.end()), plan.partitions.end());
     }
@@ -493,8 +508,8 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
     // lock -> prepare -> writeBatch -> release -> sync in a single shard call
     // instead of 4 separate invoke_on hops and session map entries.
     if (shards.size() == 1 && !hasTxnStepHook()) {
-        const auto& [shard, plan] = *shards.begin();
-        auto [committed, outcomes] = co_await stores_.invoke_on(shard, [&plan](DocStore& store) {
+        auto& plan = shards[0];
+        auto [committed, outcomes] = co_await stores_.invoke_on(plan.shard, [&plan](DocStore& store) {
             return store.tables().transactSingleShard(plan.partitions, plan.actions);
         });
         TransactResult result;
@@ -507,37 +522,33 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
     TransactResult result;
     result.outcomes.resize(actions.size());
     std::vector<unsigned> entered;
+    entered.reserve(shards.size());
     std::exception_ptr failure;
     bool intentWritten = false;
     const bool parallelShards = shards.size() > 1 && !hasTxnStepHook();
     try {
-        for (auto& [shard, plan] : shards) {
-            entered.push_back(shard);
+        for (auto& plan : shards) {
+            entered.push_back(plan.shard);
             co_await stores_.invoke_on(
-                shard, [txn, &plan](DocStore& store) { return store.tables().txnLock(txn, plan.partitions); });
+                plan.shard, [txn, &plan](DocStore& store) { return store.tables().txnLock(txn, plan.partitions); });
         }
 
         txnStep(TxnStep::Locked);
         std::vector<StagedWrite> staged;
+        staged.reserve(actions.size());
         bool allOk = true;
         if (parallelShards) {
-            std::vector<std::pair<unsigned, ShardPlan*>> list;
-            list.reserve(shards.size());
-            for (auto& [shard, plan] : shards) {
-                list.emplace_back(shard, &plan);
-            }
-            std::vector<PrepareResult> preparedList(list.size());
+            std::vector<PrepareResult> preparedList(shards.size());
             co_await seastar::parallel_for_each(
-                std::views::iota(size_t{0}, list.size()), [this, txn, &list, &preparedList](size_t idx) {
-                    const unsigned shard = list[idx].first;
-                    ShardPlan& plan = *list[idx].second;
+                std::views::iota(size_t{0}, shards.size()), [this, txn, &shards, &preparedList](size_t idx) {
+                    ShardPlan& plan = shards[idx];
                     return stores_
-                        .invoke_on(shard,
+                        .invoke_on(plan.shard,
                                    [txn, &plan](DocStore& store) { return store.tables().txnPrepare(txn, plan.actions); })
                         .then([&preparedList, idx](PrepareResult p) { preparedList[idx] = std::move(p); });
                 });
-            for (size_t idx = 0; idx < list.size(); ++idx) {
-                ShardPlan& plan = *list[idx].second;
+            for (size_t idx = 0; idx < shards.size(); ++idx) {
+                ShardPlan& plan = shards[idx];
                 PrepareResult& prepared = preparedList[idx];
                 for (size_t i = 0; i < prepared.outcomes.size(); ++i) {
                     allOk = allOk && prepared.outcomes[i].status == WriteStatus::Ok;
@@ -548,9 +559,9 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
                 }
             }
         } else {
-            for (auto& [shard, plan] : shards) {
+            for (auto& plan : shards) {
                 PrepareResult prepared = co_await stores_.invoke_on(
-                    shard, [txn, &plan](DocStore& store) { return store.tables().txnPrepare(txn, plan.actions); });
+                    plan.shard, [txn, &plan](DocStore& store) { return store.tables().txnPrepare(txn, plan.actions); });
                 for (size_t i = 0; i < prepared.outcomes.size(); ++i) {
                     allOk = allOk && prepared.outcomes[i].status == WriteStatus::Ok;
                     result.outcomes[plan.positions[i]] = std::move(prepared.outcomes[i]);
@@ -564,24 +575,24 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
         txnStep(TxnStep::Prepared);
         if (allOk) {
             if (shards.size() == 1) {
-                co_await stores_.invoke_on(shards.begin()->first,
+                co_await stores_.invoke_on(shards[0].shard,
                                            [txn](DocStore& store) { return store.tables().txnApply(txn, false); });
             } else if (!staged.empty()) {
-                co_await seastar::parallel_for_each(shards, [this](const auto& shard) {
-                    return stores_.invoke_on(shard.first, [](DocStore& store) { return store.tables().txnSyncBase(); });
+                co_await seastar::parallel_for_each(shards, [this](const ShardPlan& plan) {
+                    return stores_.invoke_on(plan.shard, [](DocStore& store) { return store.tables().txnSyncBase(); });
                 });
                 const std::string record = TableStore::encodeIntent(staged);
                 co_await stores_.local().tables().writeIntent(txn, record);
                 intentWritten = true;
                 if (parallelShards) {
-                    co_await seastar::parallel_for_each(shards, [this, txn](const auto& shard) {
-                        return stores_.invoke_on(shard.first,
+                    co_await seastar::parallel_for_each(shards, [this, txn](const ShardPlan& plan) {
+                        return stores_.invoke_on(plan.shard,
                                                  [txn](DocStore& store) { return store.tables().txnApply(txn, true); });
                     });
                 } else {
-                    for (auto& [shard, plan] : shards) {
+                    for (auto& plan : shards) {
                         co_await stores_.invoke_on(
-                            shard, [txn](DocStore& store) { return store.tables().txnApply(txn, true); });
+                            plan.shard, [txn](DocStore& store) { return store.tables().txnApply(txn, true); });
                     }
                 }
                 co_await stores_.local().tables().clearIntent(txn);

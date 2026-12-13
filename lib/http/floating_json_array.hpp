@@ -48,7 +48,17 @@ struct glz::from<glz::JSON, timestar::http::FloatingJsonArray> {
         }
         // Glaze validates the complete array, including the token inspected
         // above; the lookahead alone never accepts a malformed number.
+        // Pre-reserve from recent array size, strictly clamped by remaining
+        // input bytes so untrusted short payloads never over-allocate.
+        static thread_local size_t lastArraySize = 0;
+        if (lastArraySize > 0 && value.values.empty()) {
+            const size_t maxPossible = static_cast<size_t>(end - it) / 2 + 1;
+            value.values.reserve(std::min(lastArraySize, maxPossible));
+        }
         glz::from<glz::JSON, std::vector<double>>::template op<Opts>(value.values, ctx, it, end);
+        if (ctx.error == glz::error_code::none && !value.values.empty()) {
+            lastArraySize = value.values.size();
+        }
         // The generic reader can report end_reached after a trailing comma;
         // top-level read_json treats that sentinel as success. Require the
         // closing bracket even when this adapter is used as a root value.

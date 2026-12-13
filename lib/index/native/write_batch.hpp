@@ -26,6 +26,8 @@ public:
     // into the batch instead of copied; lvalues and literals copy as before.
     void put(std::string key, std::string value);
     void remove(std::string key);
+    void appendMove(IndexWriteBatch&& other);
+    void truncate(size_t newCount);
     void clear();
     void reserve(size_t n) { ops_.reserve(n); }
 
@@ -39,6 +41,9 @@ public:
 
     // Apply all operations to a MemTable atomically.
     void applyTo(MemTable& memtable) const;
+    // Move-consuming variant: transfers owned key/value buffers into memtable.
+    // On exception, retains only the unapplied suffix so a retry stays exact.
+    void applyToMove(MemTable& memtable);
 
     // Serialization for WAL persistence.
     // Format: [op_count (4 bytes LE)] [per op: type(1) key_len(4) key value_len(4) value]

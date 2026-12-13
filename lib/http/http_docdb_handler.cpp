@@ -6,6 +6,7 @@
 #include "request_body.hpp"
 #include "timestar_config.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/timer.hh>
@@ -51,6 +52,12 @@ private:
     seastar::httpd::operation_type method_;
 };
 
+void appendU64(std::string& out, uint64_t v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(ptr - buf));
+}
+
 void appendExplain(std::string& out, const QueryExplain& e) {
     out.append(R"(,"explain":{"route":)");
     timestar::docstore::appendJsonString(out, e.route);
@@ -59,11 +66,11 @@ void appendExplain(std::string& out, const QueryExplain& e) {
         timestar::docstore::appendJsonString(out, e.indexPath);
     }
     out.append(R"(,"examined":)");
-    out.append(std::to_string(e.examined));
+    appendU64(out, e.examined);
     out.append(R"(,"examinedBytes":)");
-    out.append(std::to_string(e.examinedBytes));
+    appendU64(out, e.examinedBytes);
     out.append(R"(,"returned":)");
-    out.append(std::to_string(e.returned));
+    appendU64(out, e.returned);
     out.push_back('}');
 }
 
@@ -95,9 +102,9 @@ std::string writeResultBody(const timestar::docstore::DocWriteResult& result) {
     out.append(R"({"status":"success","documents":[)");
     out.append(result.documents);
     out.append(R"(],"count":)");
-    out.append(std::to_string(result.count));
+    appendU64(out, result.count);
     out.append(R"(,"written":)");
-    out.append(std::to_string(result.written));
+    appendU64(out, result.written);
     out.push_back('}');
     return out;
 }
@@ -268,7 +275,7 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleQuery(std::stri
         out.append(R"({"status":"success","documents":[)");
         out.append(first.documents);
         out.append(R"(],"count":)");
-        out.append(std::to_string(first.count));
+        appendU64(out, first.count);
         if (first.more && limitReached) {
             out.append(R"(,"next":)");
             timestar::docstore::appendJsonString(out, first.nextAfter);

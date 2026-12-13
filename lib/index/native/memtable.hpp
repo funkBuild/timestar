@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tsl/robin_map.h>
+
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -21,9 +23,14 @@ namespace timestar::index {
 class MemTable {
 public:
     MemTable() = default;
+    MemTable(const MemTable&) = delete;
+    MemTable& operator=(const MemTable&) = delete;
 
     // Insert or update a key-value pair.
     void put(std::string_view key, std::string_view value);
+    // Move-owning variant: avoids copying key/value buffers when the caller
+    // owns an IndexWriteBatch that is being consumed.
+    void putMove(std::string&& key, std::string&& value);
 
     // Look up a key. Returns:
     //   - std::nullopt if the key is not present OR is a tombstone
@@ -40,6 +47,7 @@ public:
 
     // Insert a tombstone for the key (marks it as deleted).
     void remove(std::string_view key);
+    void removeMove(std::string&& key);
 
     // Check if a key is a tombstone.
     bool isTombstone(std::string_view key) const;
@@ -84,8 +92,12 @@ public:
     Iterator newIterator() const;
 
 private:
-    // Using std::less<> enables heterogeneous lookup with string_view
+    // Using std::less<> enables heterogeneous lookup with string_view.
+    // std::map nodes never move in memory and MemTable never erases nodes, so
+    // hashIndex_ holds stable string_view keys and value pointers for O(1)
+    // point lookups and overwrites while entries_ serves sorted range scans.
     std::map<std::string, std::optional<std::string>, std::less<>> entries_;
+    tsl::robin_map<std::string_view, std::optional<std::string>*> hashIndex_;
     size_t approxMemory_ = 0;
 };
 

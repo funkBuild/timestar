@@ -795,6 +795,71 @@ seastar::future<> SSTableReader::Iterator::loadBlockSlow(size_t idx) {
     blockIter_ = blockReader_.newIterator();
 }
 
+bool SSTableReader::Iterator::trySeekToFirst() {
+    if (reader_->index_.empty()) {
+        valid_ = false;
+        return true;
+    }
+    if (!tryLoadBlockCached(0)) {
+        return false;
+    }
+    if (blockReader_.valid()) {
+        blockIter_.seekToFirst();
+        updateFromBlockIter();
+    }
+    return true;
+}
+
+bool SSTableReader::Iterator::trySeek(std::string_view target) {
+    if (reader_->index_.empty()) {
+        valid_ = false;
+        return true;
+    }
+    const size_t lo = reader_->findBlock(target);
+    if (!tryLoadBlockCached(lo)) {
+        return false;
+    }
+    if (!blockReader_.valid()) {
+        valid_ = false;
+        return true;
+    }
+    blockIter_.seek(target);
+    updateFromBlockIter();
+    if (!valid_ && lo + 1 < reader_->index_.size()) {
+        if (!tryLoadBlockCached(lo + 1)) {
+            return false;
+        }
+        if (blockReader_.valid()) {
+            blockIter_.seekToFirst();
+            updateFromBlockIter();
+        }
+    }
+    return true;
+}
+
+bool SSTableReader::Iterator::tryNextCached() {
+    if (!valid_) {
+        return true;
+    }
+    if (blockIter_.hasNext()) {
+        blockIter_.next();
+        updateFromBlockIter();
+        return true;
+    }
+    if (blockIndex_ + 1 >= reader_->index_.size()) {
+        valid_ = false;
+        return true;
+    }
+    if (!tryLoadBlockCached(blockIndex_ + 1)) {
+        return false;
+    }
+    if (blockReader_.valid()) {
+        blockIter_.seekToFirst();
+        updateFromBlockIter();
+    }
+    return true;
+}
+
 seastar::future<> SSTableReader::Iterator::seekToFirst() {
     if (reader_->index_.empty()) {
         valid_ = false;
@@ -1002,6 +1067,42 @@ seastar::future<bool> SSTableReader::ReverseIterator::previousRegionSlow() {
         }
         if (blockIndex_ == 0) {
             co_return false;
+        }
+    }
+}
+
+bool SSTableReader::ReverseIterator::trySeekBefore(std::string_view bound) {
+    valid_ = false;
+    if (reader_->index_.empty()) {
+        return true;
+    }
+    const size_t targetBlock = bound.empty() ? reader_->index_.size() - 1 : reader_->findBlock(bound);
+    if (!tryLoadBlockCached(targetBlock)) {
+        return false;
+    }
+    if (!bound.empty() && region_ > 0) {
+        region_ = blockReader_.restartsBelow(bound);
+        if (region_ > 0) {
+            decodeRegion(region_ - 1, bound);
+        }
+    }
+    if (pos_ > 0) {
+        valid_ = true;
+        return true;
+    }
+    while (true) {
+        while (region_ > 0) {
+            decodeRegion(region_ - 1);
+            if (pos_ > 0) {
+                valid_ = true;
+                return true;
+            }
+        }
+        if (blockIndex_ == 0) {
+            return true;
+        }
+        if (!tryLoadBlockCached(blockIndex_ - 1)) {
+            return false;
         }
     }
 }

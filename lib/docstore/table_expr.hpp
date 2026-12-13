@@ -25,6 +25,7 @@
 
 #include "table_value.hpp"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -52,13 +53,56 @@ const AttrValue* resolvePath(const AttrValue& item, const Path& path);
 // request's expressions used (DynamoDB refuses a request that defines a
 // placeholder it never uses).
 struct Placeholders {
-    std::vector<std::pair<std::string, std::string>> names;  // "#n" -> attribute name
-    std::vector<std::pair<std::string, AttrValue>> values;   // ":v" -> value
-    std::vector<bool> nameUsed;
-    std::vector<bool> valueUsed;
+    struct NameEntry {
+        std::string placeholder;
+        std::string name;
+        bool used = false;
+    };
+    struct ValueEntry {
+        std::string placeholder;
+        AttrValue value;
+        bool used = false;
+    };
+    static constexpr size_t kInlineCapacity = 8;
+
+    std::array<NameEntry, kInlineCapacity> inlineNames;
+    size_t inlineNameCount = 0;
+    std::vector<NameEntry> overflowNames;
+
+    std::array<ValueEntry, kInlineCapacity> inlineValues;
+    size_t inlineValueCount = 0;
+    std::vector<ValueEntry> overflowValues;
+
     bool namesSupplied = false;
     bool valuesSupplied = false;
 
+    void reserveNames(size_t n) {
+        if (n > kInlineCapacity) {
+            overflowNames.reserve(n - kInlineCapacity);
+        }
+    }
+    void reserveValues(size_t n) {
+        if (n > kInlineCapacity) {
+            overflowValues.reserve(n - kInlineCapacity);
+        }
+    }
+    size_t nameCount() const noexcept { return inlineNameCount + overflowNames.size(); }
+    size_t valueCount() const noexcept { return inlineValueCount + overflowValues.size(); }
+    const std::string* findPlaceholderForName(std::string_view attribute) const {
+        for (size_t i = 0; i < inlineNameCount; ++i) {
+            if (inlineNames[i].name == attribute) {
+                return &inlineNames[i].placeholder;
+            }
+        }
+        for (const auto& entry : overflowNames) {
+            if (entry.name == attribute) {
+                return &entry.placeholder;
+            }
+        }
+        return nullptr;
+    }
+    bool hasName(std::string_view placeholder) const;
+    bool hasValue(std::string_view placeholder) const;
     void addName(std::string placeholder, std::string name);
     void addValue(std::string placeholder, AttrValue value);
     const std::string* name(std::string_view placeholder);

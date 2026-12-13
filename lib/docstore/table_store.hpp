@@ -66,6 +66,8 @@ struct WriteRequest {
     const TableSchema* schema = nullptr;
     ItemKey key;
     const AttrValue* keyAttributes = nullptr;  // Update: what a new item starts from
+    const RawKeyAttr* rawKeyAttrs = nullptr;   // Update fast path: lazy key attrs (avoids AttrValue map when item exists)
+    uint8_t rawKeyCount = 0;
     const AttrValue* item = nullptr;           // Put
     // Put, direct route: the item's stored text, already written by the
     // coordinator. `item` then holds only the attributes the coordinator's
@@ -206,13 +208,25 @@ public:
     seastar::future<std::vector<std::optional<std::string>>> batchGet(
         const std::vector<std::pair<const TableSchema*, const ItemKey*>>& keys);
     seastar::future<WriteOutcome> write(const WriteRequest& request);
+    // Synchronous-prepare fast path for local writes: returns nullopt with no
+    // side effects when the partition is locked or the item misses cache, so
+    // the caller can safely hand off owned state to an async coroutine.
+    std::optional<seastar::future<WriteOutcome>> tryWriteFast(const WriteRequest& request);
     seastar::future<std::vector<WriteOutcome>> batchWrite(const std::vector<const WriteRequest*>& requests);
+    std::optional<seastar::future<std::vector<WriteOutcome>>> tryBatchWriteFast(
+        const std::vector<const WriteRequest*>& requests);
     seastar::future<ReadPage> read(const ReadRequest& request, bool compactUnmatched = false);
+    // Zero-coroutine synchronous non-index read when all blocks hit BlockCache.
+    // Returns true if completed synchronously (or table not found), false on
+    // cache miss / preemption / index read (caller calls read()).
+    bool tryReadSync(const ReadRequest& request, bool compactUnmatched, ReadPage& page);
 
     // Single-shard atomic transaction fast path (when no TxnStepHook is installed):
     // locks -> prepare -> writeBatch -> release -> sync in a single shard call.
     seastar::future<std::pair<bool, std::vector<WriteOutcome>>> transactSingleShard(
         const std::vector<std::string>& partitions, const std::vector<const WriteRequest*>& actions);
+    std::optional<seastar::future<std::pair<bool, std::vector<WriteOutcome>>>> tryTransactSingleShardFast(
+        const std::vector<std::string_view>& partitions, const std::vector<const WriteRequest*>& actions);
 
     // ----------------------------------------------------------- transactions
     // The coordinator locks every participating shard in shard order, each
@@ -282,6 +296,16 @@ private:
     seastar::future<WriteOutcome> finishWriteSlow(seastar::lw_shared_ptr<seastar::gate> users,
                                                   PartitionLocks::Holder lock, WriteOutcome out,
                                                   seastar::future<> wbFut);
+    seastar::future<std::vector<WriteOutcome>> finishBatchWriteSlow(
+        std::vector<seastar::lw_shared_ptr<seastar::gate>> users, std::vector<PartitionLocks::Holder> locks,
+        std::vector<WriteOutcome> outcomes, seastar::future<> wbFut);
+    seastar::future<std::vector<WriteOutcome>> batchWriteSlow(const std::vector<const WriteRequest*>& requests);
+    seastar::future<std::pair<bool, std::vector<WriteOutcome>>> finishTransactSingleShardSlow(
+        std::vector<seastar::lw_shared_ptr<seastar::gate>> users, std::vector<PartitionLocks::Holder> locks,
+        std::vector<WriteOutcome> outcomes, seastar::future<> wbFut);
+    seastar::future<std::pair<bool, std::vector<WriteOutcome>>> transactSingleShardSlow(
+        const std::vector<std::string>& partitions, const std::vector<const WriteRequest*>& actions);
+    seastar::future<ReadPage> readSlow(const ReadRequest& request, bool compactUnmatched);
     bool expired(const TableSchema& schema, const AttrValue& item) const;
     bool updateOnText(const WriteRequest& request, const TableSchema& schema, const ValueView& view,
                       index::IndexWriteBatch& batch, WriteOutcome& out);

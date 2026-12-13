@@ -36,18 +36,16 @@ public:
     Placeholders placeholders;
 
     std::string name(const std::string& attribute) {
-        for (const auto& [placeholder, existing] : placeholders.names) {
-            if (existing == attribute) {
-                return placeholder;
-            }
+        if (const std::string* existing = placeholders.findPlaceholderForName(attribute)) {
+            return *existing;
         }
-        std::string placeholder = "#n" + std::to_string(placeholders.names.size());
+        std::string placeholder = "#n" + std::to_string(placeholders.nameCount());
         placeholders.addName(placeholder, attribute);
         return placeholder;
     }
 
     std::string value(AttrValue v) {
-        std::string placeholder = ":v" + std::to_string(placeholders.values.size());
+        std::string placeholder = ":v" + std::to_string(placeholders.valueCount());
         placeholders.addValue(placeholder, std::move(v));
         return placeholder;
     }

@@ -29,11 +29,91 @@ static seastar::logger index_wal_log("timestar.index_wal");
 #if defined(__x86_64__) || defined(_M_X64)
     #include <nmmintrin.h>  // SSE 4.2 CRC32C intrinsics
 
+namespace {
+
+using Gf2Mat = std::array<uint32_t, 32>;
+using ShiftTable = std::array<std::array<uint32_t, 256>, 4>;
+
+constexpr uint32_t gf2MatVec(const Gf2Mat& mat, uint32_t vec) noexcept {
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; ++i) {
+        if ((vec >> i) & 1U) {
+            sum ^= mat[i];
+        }
+    }
+    return sum;
+}
+
+constexpr Gf2Mat gf2MatSquare(const Gf2Mat& mat) noexcept {
+    Gf2Mat sq{};
+    for (int i = 0; i < 32; ++i) {
+        sq[i] = gf2MatVec(mat, mat[i]);
+    }
+    return sq;
+}
+
+constexpr Gf2Mat makeCrc32cShiftMatPow2(int log2Bits) noexcept {
+    // 1 zero bit shift for reflected Castagnoli polynomial 0x82F63B78.
+    Gf2Mat m{};
+    m[0] = 0x82F63B78U;
+    for (int i = 1; i < 32; ++i) {
+        m[i] = 1U << (i - 1);
+    }
+    for (int s = 0; s < log2Bits; ++s) {
+        m = gf2MatSquare(m);
+    }
+    return m;
+}
+
+constexpr ShiftTable makeShiftTable(const Gf2Mat& mat) noexcept {
+    ShiftTable t{};
+    for (int b = 0; b < 4; ++b) {
+        for (int v = 0; v < 256; ++v) {
+            t[b][v] = gf2MatVec(mat, static_cast<uint32_t>(v) << (b * 8));
+        }
+    }
+    return t;
+}
+
+// 256 bytes = 2048 bits = 2^11 bits; 512 bytes = 4096 bits = 2^12 bits.
+constexpr ShiftTable kCrcShift256 = makeShiftTable(makeCrc32cShiftMatPow2(11));
+constexpr ShiftTable kCrcShift512 = makeShiftTable(makeCrc32cShiftMatPow2(12));
+
+inline uint32_t applyShiftTable(const ShiftTable& t, uint32_t crc) noexcept {
+    return t[0][crc & 0xFFU] ^ t[1][(crc >> 8) & 0xFFU] ^ t[2][(crc >> 16) & 0xFFU] ^ t[3][(crc >> 24) & 0xFFU];
+}
+
+}  // namespace
+
 __attribute__((target("sse4.2"))) uint32_t IndexWAL::computeCrc32(const char* data, size_t len) {
     uint64_t crc = 0xFFFFFFFF;
     const auto* p = reinterpret_cast<const uint8_t*>(data);
 
-    // Process 8 bytes at a time
+    // 3-way parallel hardware CRC32C (768 bytes = 3 x 256-byte lanes).
+    // Hides the 3-cycle latency of _mm_crc32_u64 behind its 1-cycle throughput.
+    while (len >= 768) {
+        uint64_t crc0 = crc;
+        uint64_t crc1 = 0;
+        uint64_t crc2 = 0;
+        const uint8_t* p0 = p;
+        const uint8_t* p1 = p + 256;
+        const uint8_t* p2 = p + 512;
+        for (size_t i = 0; i < 256; i += 8) {
+            uint64_t v0, v1, v2;
+            std::memcpy(&v0, p0 + i, 8);
+            std::memcpy(&v1, p1 + i, 8);
+            std::memcpy(&v2, p2 + i, 8);
+            crc0 = _mm_crc32_u64(crc0, v0);
+            crc1 = _mm_crc32_u64(crc1, v1);
+            crc2 = _mm_crc32_u64(crc2, v2);
+        }
+        crc = applyShiftTable(kCrcShift512, static_cast<uint32_t>(crc0)) ^
+              applyShiftTable(kCrcShift256, static_cast<uint32_t>(crc1)) ^ static_cast<uint32_t>(crc2);
+        p += 768;
+        len -= 768;
+    }
+
+    // Process remaining 8 bytes at a time
     while (len >= 8) {
         uint64_t val;
         std::memcpy(&val, p, 8);

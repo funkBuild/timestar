@@ -1,6 +1,8 @@
 #include "plain_write_batch.hpp"
 
+#include <array>
 #include <charconv>
+#include <limits>
 #include <system_error>
 
 namespace timestar::http {
@@ -8,7 +10,7 @@ namespace timestar::http {
 namespace {
 
 inline bool isDigit(char c) noexcept {
-    return c >= '0' && c <= '9';
+    return static_cast<unsigned char>(c - '0') <= 9u;
 }
 
 inline void skipWs(const char*& p, const char* end) noexcept {
@@ -27,6 +29,27 @@ inline bool expect(const char*& p, const char* end, char c) noexcept {
     return false;
 }
 
+// Lookup table for readPlainString: 0 = plain printable ASCII (no quote/backslash),
+// 1 = closing '"', 2 = disallowed (control / non-ASCII / '\\').
+inline constexpr std::array<uint8_t, 256> kPlainStrLut = []() {
+    std::array<uint8_t, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+        if (i == '"') {
+            t[i] = 1;
+        } else if (i < 0x20 || i > 0x7E || i == '\\') {
+            t[i] = 2;
+        } else {
+            t[i] = 0;
+        }
+    }
+    return t;
+}();
+
+// Exact IEEE-754 powers of ten up to 10^22 (every entry is exact in double).
+inline constexpr double kPow10[16] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+};
+
 // A string of printable ASCII with no escapes. Anything else — an escape, a
 // control character, a non-ASCII byte — is left to the DOM parser, which owns
 // unescaping and UTF-8 validation.
@@ -36,71 +59,19 @@ inline bool readPlainString(const char*& p, const char* end, std::string_view& o
         return false;
     }
     const char* const start = ++p;
-    for (; p < end; ++p) {
-        const unsigned char c = static_cast<unsigned char>(*p);
-        if (c == '"') {
-            out = std::string_view(start, static_cast<size_t>(p - start));
-            ++p;
-            return true;
-        }
-        if (c < 0x20 || c > 0x7E || c == '\\') {
+    while (p < end) {
+        const uint8_t cls = kPlainStrLut[static_cast<unsigned char>(*p)];
+        if (cls != 0) {
+            if (cls == 1) {
+                out = std::string_view(start, static_cast<size_t>(p - start));
+                ++p;
+                return true;
+            }
             return false;
         }
+        ++p;
     }
     return false;
-}
-
-// A number in exactly the JSON grammar:
-//   -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-// reporting which optional parts it has. Those decide how the DOM stores it:
-// a fraction makes it a double; neither part makes it an integer; an exponent
-// WITHOUT a fraction can go either way there ("1e5" is the integer 100000,
-// "1e-1" a double), so callers leave that form to the DOM.
-struct NumberShape {
-    bool hasFraction = false;
-    bool hasExponent = false;
-};
-
-inline bool scanNumber(const char*& p, const char* end, NumberShape& shape) noexcept {
-    if (p < end && *p == '-') {
-        ++p;
-    }
-    if (p >= end) {
-        return false;
-    }
-    if (*p == '0') {
-        ++p;
-    } else if (*p >= '1' && *p <= '9') {
-        do {
-            ++p;
-        } while (p < end && isDigit(*p));
-    } else {
-        return false;
-    }
-    if (p < end && *p == '.') {
-        ++p;
-        if (p >= end || !isDigit(*p)) {
-            return false;
-        }
-        do {
-            ++p;
-        } while (p < end && isDigit(*p));
-        shape.hasFraction = true;
-    }
-    if (p < end && (*p == 'e' || *p == 'E')) {
-        ++p;
-        if (p < end && (*p == '+' || *p == '-')) {
-            ++p;
-        }
-        if (p >= end || !isDigit(*p)) {
-            return false;
-        }
-        do {
-            ++p;
-        } while (p < end && isDigit(*p));
-        shape.hasExponent = true;
-    }
-    return true;
 }
 
 // A field value: number, true/false, or plain string.
@@ -140,23 +111,100 @@ inline bool readScalar(const char*& p, const char* end, PlainField& field) noexc
     }
 
     const char* const start = p;
-    NumberShape shape;
-    if (!scanNumber(p, end, shape)) {
+    const bool neg = (*p == '-');
+    if (neg) {
+        ++p;
+    }
+    if (p >= end) {
         return false;
     }
-    if (!shape.hasFraction) {
-        if (shape.hasExponent) {
+    uint64_t mantissa = 0;
+    size_t sigDigits = 0;
+    bool overflow = false;
+    if (*p == '0') {
+        ++p;
+    } else if (*p >= '1' && *p <= '9') {
+        do {
+            const uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (sigDigits < 18) {
+                mantissa = mantissa * 10 + d;
+                ++sigDigits;
+            } else {
+                overflow = true;
+            }
+            ++p;
+        } while (p < end && isDigit(*p));
+    } else {
+        return false;
+    }
+    bool hasFraction = false;
+    size_t fracDigits = 0;
+    if (p < end && *p == '.') {
+        ++p;
+        if (p >= end || !isDigit(*p)) {
+            return false;
+        }
+        do {
+            const uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (sigDigits < 15 && fracDigits < 15) {
+                mantissa = mantissa * 10 + d;
+                if (mantissa != 0) {
+                    ++sigDigits;
+                }
+            } else {
+                overflow = true;
+            }
+            ++fracDigits;
+            ++p;
+        } while (p < end && isDigit(*p));
+        hasFraction = true;
+    }
+    bool hasExponent = false;
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        ++p;
+        if (p < end && (*p == '+' || *p == '-')) {
+            ++p;
+        }
+        if (p >= end || !isDigit(*p)) {
+            return false;
+        }
+        do {
+            ++p;
+        } while (p < end && isDigit(*p));
+        hasExponent = true;
+    }
+
+    if (!hasFraction) {
+        if (hasExponent) {
             return false;  // "1e5": integer or double is the DOM's call
         }
-        // Only integers that fit int64. Larger ones (and "-0") are stored by
-        // the DOM in ways not worth reproducing here.
+        if (!overflow) {
+            if (mantissa == 0 && neg) {
+                return false;  // "-0" left to DOM
+            }
+            field.kind = PlainField::Kind::Integer;
+            field.integer = neg ? -static_cast<int64_t>(mantissa) : static_cast<int64_t>(mantissa);
+            return true;
+        }
+        // 19+ digits: verify exact int64 range via from_chars.
         int64_t value = 0;
         const auto [ptr, ec] = std::from_chars(start, p, value);
-        if (ec != std::errc() || ptr != p || (value == 0 && *start == '-')) {
+        if (ec != std::errc() || ptr != p || (value == 0 && neg)) {
             return false;
         }
         field.kind = PlainField::Kind::Integer;
         field.integer = value;
+        return true;
+    }
+    // Clinger fast path: mantissa < 2^53 (<= 15 digits) and fracDigits <= 15
+    // with no exponent -> exact IEEE-754 double via single division by kPow10.
+    if (!hasExponent && !overflow && sigDigits <= 15 && fracDigits <= 15) {
+        double v = static_cast<double>(mantissa) / kPow10[fracDigits];
+        if (neg) {
+            v = -v;
+        }
+        field.kind = PlainField::Kind::Float;
+        field.real = v;
         return true;
     }
     double value = 0.0;
@@ -170,18 +218,43 @@ inline bool readScalar(const char*& p, const char* end, PlainField& field) noexc
 }
 
 // A timestamp: a non-negative integer that fits uint64.
+// Single-pass accumulation avoids scanning 19 digits twice.
 inline bool readTimestamp(const char*& p, const char* end, uint64_t& out) noexcept {
     skipWs(p, end);
-    const char* const start = p;
     if (p >= end || !isDigit(*p)) {
         return false;
     }
-    NumberShape shape;
-    if (!scanNumber(p, end, shape) || shape.hasFraction || shape.hasExponent) {
+    if (*p == '0') {
+        ++p;
+        if (p < end && (isDigit(*p) || *p == '.' || *p == 'e' || *p == 'E')) {
+            return false;
+        }
+        out = 0;
+        return true;
+    }
+    uint64_t acc = static_cast<uint64_t>(*p - '0');
+    ++p;
+    size_t digits = 1;
+    while (p < end && isDigit(*p)) {
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (digits < 19) [[likely]] {
+            acc = acc * 10 + d;
+        } else if (digits == 19) {
+            if (acc > (std::numeric_limits<uint64_t>::max() - d) / 10) {
+                return false;
+            }
+            acc = acc * 10 + d;
+        } else {
+            return false;
+        }
+        ++digits;
+        ++p;
+    }
+    if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) {
         return false;
     }
-    const auto [ptr, ec] = std::from_chars(start, p, out);
-    return ec == std::errc() && ptr == p;
+    out = acc;
+    return true;
 }
 
 // {"k":"v",...} with distinct keys; may be empty.

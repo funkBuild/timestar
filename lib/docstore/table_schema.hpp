@@ -134,6 +134,11 @@ struct RawKeyAttr {
     double number = 0.0;
 };
 
+// Direct key builder from an already-extracted AttrValue map into a reusable
+// ItemKey buffer (preserves partition/key capacities). Returns true on valid
+// non-empty key; false on any mismatch so caller falls back for error text.
+bool tryBuildItemKeyFromMap(const TableSchema& schema, const AttrValue& map, ItemKey& out);
+
 // Direct key builder for GetItem / DeleteItem fast paths. Returns true on exact
 // schema match; false on any mismatch or unsupported type (e.g. Binary), so the
 // caller falls back to the general route for exact error messages.
@@ -154,6 +159,9 @@ std::optional<std::string> validateIndexKeys(const TableSchema& schema, const At
 // an index key attribute, or holds one of another type).
 std::optional<std::string> indexEntryKey(const TableSchema& schema, const IndexDef& index, const AttrValue& item,
                                          std::string_view itemKey);
+bool indexEntryKeyInto(const TableSchema& schema, const IndexDef& index, const AttrValue& item,
+                       std::string_view itemKey, std::string& out);
+void appendIndexPrefix(std::string& out, uint32_t tableId, uint8_t indexId);
 std::string indexEntryValue(std::string_view itemKey);
 // The item an index entry points at. False for a malformed entry.
 bool itemKeyOfIndexEntry(const TableSchema& schema, const IndexDef& index, std::string_view entryKey,

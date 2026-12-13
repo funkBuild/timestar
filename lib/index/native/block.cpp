@@ -41,12 +41,36 @@ void BlockBuilder::add(std::string_view key, std::string_view value) {
     uint32_t unshared = static_cast<uint32_t>(key.size()) - shared;
     uint32_t valLen = static_cast<uint32_t>(value.size());
 
-    // Encode: shared_prefix_len | unshared_key_len | value_len | key_suffix | value
-    appendVarint32(buffer_, shared);
-    appendVarint32(buffer_, unshared);
-    appendVarint32(buffer_, valLen);
-    buffer_.append(key.data() + shared, unshared);
-    buffer_.append(value.data(), valLen);
+    // Encode header varints into a small stack buffer and append in one batch.
+    char hdr[16];
+    char* hp = hdr;
+    auto putVarint = [&](uint32_t v) {
+        while (v >= 0x80) {
+            *hp++ = static_cast<char>(v | 0x80);
+            v >>= 7;
+        }
+        *hp++ = static_cast<char>(v);
+    };
+    putVarint(shared);
+    putVarint(unshared);
+    putVarint(valLen);
+    const size_t hdrLen = static_cast<size_t>(hp - hdr);
+
+    const size_t base = buffer_.size();
+    const size_t total = hdrLen + unshared + valLen;
+    buffer_.resize_and_overwrite(base + total, [&](char* buf, size_t) {
+        char* p = buf + base;
+        std::memcpy(p, hdr, hdrLen);
+        p += hdrLen;
+        if (unshared > 0) {
+            std::memcpy(p, key.data() + shared, unshared);
+            p += unshared;
+        }
+        if (valLen > 0) {
+            std::memcpy(p, value.data(), valLen);
+        }
+        return base + total;
+    });
 
     lastKey_.assign(key.data(), key.size());
     ++entryCount_;

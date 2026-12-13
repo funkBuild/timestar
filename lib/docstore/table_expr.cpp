@@ -78,31 +78,83 @@ std::optional<std::string> overlapError(const std::vector<Path>& paths) {
 
 // =========================================================== placeholders
 
+bool Placeholders::hasName(std::string_view placeholder) const {
+    for (size_t i = 0; i < inlineNameCount; ++i) {
+        if (inlineNames[i].placeholder == placeholder) {
+            return true;
+        }
+    }
+    for (const auto& entry : overflowNames) {
+        if (entry.placeholder == placeholder) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Placeholders::hasValue(std::string_view placeholder) const {
+    for (size_t i = 0; i < inlineValueCount; ++i) {
+        if (inlineValues[i].placeholder == placeholder) {
+            return true;
+        }
+    }
+    for (const auto& entry : overflowValues) {
+        if (entry.placeholder == placeholder) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Placeholders::addName(std::string placeholder, std::string name) {
-    names.emplace_back(std::move(placeholder), std::move(name));
-    nameUsed.push_back(false);
+    if (inlineNameCount < kInlineCapacity) {
+        auto& slot = inlineNames[inlineNameCount++];
+        slot.placeholder = std::move(placeholder);
+        slot.name = std::move(name);
+        slot.used = false;
+    } else {
+        overflowNames.push_back(NameEntry{std::move(placeholder), std::move(name), false});
+    }
 }
 
 void Placeholders::addValue(std::string placeholder, AttrValue value) {
-    values.emplace_back(std::move(placeholder), std::move(value));
-    valueUsed.push_back(false);
+    if (inlineValueCount < kInlineCapacity) {
+        auto& slot = inlineValues[inlineValueCount++];
+        slot.placeholder = std::move(placeholder);
+        slot.value = std::move(value);
+        slot.used = false;
+    } else {
+        overflowValues.push_back(ValueEntry{std::move(placeholder), std::move(value), false});
+    }
 }
 
 const std::string* Placeholders::name(std::string_view placeholder) {
-    for (size_t i = 0; i < names.size(); ++i) {
-        if (names[i].first == placeholder) {
-            nameUsed[i] = true;
-            return &names[i].second;
+    for (size_t i = 0; i < inlineNameCount; ++i) {
+        if (inlineNames[i].placeholder == placeholder) {
+            inlineNames[i].used = true;
+            return &inlineNames[i].name;
+        }
+    }
+    for (auto& entry : overflowNames) {
+        if (entry.placeholder == placeholder) {
+            entry.used = true;
+            return &entry.name;
         }
     }
     return nullptr;
 }
 
 const AttrValue* Placeholders::value(std::string_view placeholder) {
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (values[i].first == placeholder) {
-            valueUsed[i] = true;
-            return &values[i].second;
+    for (size_t i = 0; i < inlineValueCount; ++i) {
+        if (inlineValues[i].placeholder == placeholder) {
+            inlineValues[i].used = true;
+            return &inlineValues[i].value;
+        }
+    }
+    for (auto& entry : overflowValues) {
+        if (entry.placeholder == placeholder) {
+            entry.used = true;
+            return &entry.value;
         }
     }
     return nullptr;
@@ -110,17 +162,27 @@ const AttrValue* Placeholders::value(std::string_view placeholder) {
 
 std::optional<std::string> Placeholders::unusedError() const {
     std::string unused;
-    for (size_t i = 0; i < names.size(); ++i) {
-        if (!nameUsed[i]) {
-            unused.append(unused.empty() ? "" : ", ").append(names[i].first);
+    for (size_t i = 0; i < inlineNameCount; ++i) {
+        if (!inlineNames[i].used) {
+            unused.append(unused.empty() ? "" : ", ").append(inlineNames[i].placeholder);
+        }
+    }
+    for (const auto& entry : overflowNames) {
+        if (!entry.used) {
+            unused.append(unused.empty() ? "" : ", ").append(entry.placeholder);
         }
     }
     if (!unused.empty()) {
         return "Value provided in ExpressionAttributeNames unused in expressions: keys: {" + unused + "}";
     }
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (!valueUsed[i]) {
-            unused.append(unused.empty() ? "" : ", ").append(values[i].first);
+    for (size_t i = 0; i < inlineValueCount; ++i) {
+        if (!inlineValues[i].used) {
+            unused.append(unused.empty() ? "" : ", ").append(inlineValues[i].placeholder);
+        }
+    }
+    for (const auto& entry : overflowValues) {
+        if (!entry.used) {
+            unused.append(unused.empty() ? "" : ", ").append(entry.placeholder);
         }
     }
     if (!unused.empty()) {
@@ -205,6 +267,7 @@ public:
         if (tok_.type == Tok::End) {
             return fail("The expression can not be empty;");
         }
+        out.reserve(4);
         while (tok_.type != Tok::End) {
             if (tok_.type != Tok::Ident) {
                 return syntaxError();
@@ -292,13 +355,15 @@ public:
                 return syntaxError();
             }
         }
-        std::vector<Path> paths;
-        paths.reserve(out.size());
-        for (const auto& action : out) {
-            paths.push_back(action.path);
-        }
-        if (auto err = overlapError(paths)) {
-            return fail(*err);
+        for (size_t i = 0; i < out.size(); ++i) {
+            for (size_t j = i + 1; j < out.size(); ++j) {
+                if (pathsOverlap(out[i].path, out[j].path)) {
+                    return fail(
+                        "Two document paths overlap with each other; must remove or rewrite one of these paths; "
+                        "path one: " +
+                        describePath(out[i].path) + ", path two: " + describePath(out[j].path));
+                }
+            }
         }
         return true;
     }
@@ -547,6 +612,9 @@ private:
         PathElement first;
         if (!pathName(first.name)) {
             return false;
+        }
+        if (tok_.type == Tok::Dot || tok_.type == Tok::LBracket) {
+            out.reserve(2);
         }
         out.push_back(std::move(first));
         while (true) {

@@ -62,7 +62,7 @@ public:
     bool conditionMatches(size_t i, const Json& doc) const;
 
     const std::vector<Condition>& conditions() const { return conditions_; }
-    bool empty() const { return conditions_.empty(); }
+    bool empty() const { return conditions_.empty() && !pinnedIdOnly_; }
 
     // Byte strings every matching document's canonical JSON must contain.
     // A document missing one cannot match and need not be parsed.
@@ -90,13 +90,15 @@ public:
     // with or without other conditions.
     const std::optional<std::string>& pinnedId() const { return pinnedId_; }
     // True when the id condition is the whole query.
-    bool onlyPinsId() const { return pinnedId_.has_value() && conditions_.size() == 1; }
+    bool onlyPinsId() const { return pinnedIdOnly_ || (pinnedId_.has_value() && conditions_.size() == 1); }
 
 private:
     std::vector<Condition> conditions_;
     std::vector<std::string> needles_;
     std::optional<std::string> pinnedId_;
     bool rawCapable_ = true;  // every condition is rawSimple
+    bool pinnedIdOnly_ = false;
+    bool pinnedIdPlain_ = false;
 
     static bool evalCondition(const Condition& c, const Json& doc);
     static std::optional<bool> evalConditionRaw(const Condition& c, std::string_view json);

@@ -9,6 +9,7 @@
 #include "sstable.hpp"
 #include "write_batch.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
+#include <seastar/core/preempt.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/timer.hh>
@@ -114,6 +116,444 @@ public:
     // The same keys, [start, end), in DESCENDING order. Empty `end` =
     // unbounded above. Resumable: continue with the last key seen as `end`.
     seastar::future<> scanRangeReverse(const std::string& start, const std::string& end, ScanCallback fn);
+
+    // Zero-coroutine synchronous ascending scan over [start, end) when all
+    // intersecting SSTable blocks are in BlockCache and preemption does not
+    // interrupt the scan. Returns true when complete (or `fn` returned false);
+    // returns false on cache miss, >8 sources, or preemption so caller falls
+    // back to async scanRange() (discarding any partial output).
+    template <class Fn>
+    bool tryScanRangeSync(std::string_view start, std::string_view end, Fn&& fn) const {
+        const bool memtableEmpty = memtable_->empty();
+        const bool immutableEmpty = !immutableMemtable_ || immutableMemtable_->empty();
+        const ReadSet& files = *readSet_;
+
+        auto mayIntersect = [&](const SSTableMetadata& meta) {
+            if (!end.empty() && !meta.minKey.empty() && meta.minKey >= end) {
+                return false;
+            }
+            if (!start.empty() && !meta.maxKey.empty() && meta.maxKey < start) {
+                return false;
+            }
+            return true;
+        };
+
+        size_t lastFirst = files.lastLevel.size();
+        size_t lastEnd = 0;
+        for (size_t i = 0; i < files.lastLevel.size(); ++i) {
+            if (mayIntersect(files.lastLevel[i]->metadata())) {
+                if (lastFirst == files.lastLevel.size()) {
+                    lastFirst = i;
+                }
+                lastEnd = i + 1;
+            }
+        }
+
+        size_t totalSources = (memtableEmpty ? 0 : 1) + (immutableEmpty ? 0 : 1) + (lastFirst < lastEnd ? 1 : 0);
+        for (const auto& reader : files.overlapping) {
+            if (mayIntersect(reader->metadata())) {
+                ++totalSources;
+            }
+        }
+        if (totalSources == 0) {
+            return true;
+        }
+        static constexpr size_t kMaxSyncSources = 8;
+        if (totalSources > kMaxSyncSources) {
+            return false;
+        }
+
+        struct SyncSource {
+            MemTable::Iterator memIter;
+            std::optional<SSTableReader::Iterator> sstIter;
+            const std::vector<std::shared_ptr<SSTableReader>>* lastLevel = nullptr;
+            size_t runIdx = 0;
+            size_t runEnd = 0;
+            int priority = 0;
+
+            bool trySkipEmpty() {
+                while (!sstIter->valid() && runIdx + 1 < runEnd) {
+                    ++runIdx;
+                    sstIter.emplace((*lastLevel)[runIdx].get());
+                    if (!sstIter->trySeekToFirst()) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            bool trySeek(std::string_view target) {
+                if (!sstIter->trySeek(target)) {
+                    return false;
+                }
+                return sstIter->valid() || runIdx + 1 >= runEnd || trySkipEmpty();
+            }
+            bool tryNext() {
+                if (!sstIter->tryNextCached()) {
+                    return false;
+                }
+                return sstIter->valid() || runIdx + 1 >= runEnd || trySkipEmpty();
+            }
+            bool valid() const { return sstIter ? sstIter->valid() : memIter.valid(); }
+            std::string_view key() const { return sstIter ? sstIter->key() : memIter.key(); }
+            std::string_view value() const { return sstIter ? sstIter->value() : memIter.value(); }
+            bool isTombstone() const {
+                if (sstIter) {
+                    const auto v = sstIter->value();
+                    return v.size() == 1 && v[0] == '\0';
+                }
+                return memIter.isTombstone();
+            }
+        };
+
+        std::array<SyncSource, kMaxSyncSources> src;
+        size_t numSources = 0;
+        if (!memtableEmpty) {
+            auto& s = src[numSources++];
+            s.memIter = memtable_->newIterator();
+            s.priority = 0;
+        }
+        int nextPriority = 1;
+        if (!immutableEmpty) {
+            auto& s = src[numSources++];
+            s.memIter = immutableMemtable_->newIterator();
+            s.priority = nextPriority++;
+        }
+        for (const auto& reader : files.overlapping) {
+            if (mayIntersect(reader->metadata())) {
+                auto& s = src[numSources++];
+                s.sstIter.emplace(reader.get());
+                s.priority = nextPriority;
+            }
+            ++nextPriority;
+        }
+        if (lastFirst < lastEnd) {
+            auto& s = src[numSources++];
+            s.lastLevel = &files.lastLevel;
+            s.runIdx = lastFirst;
+            s.runEnd = lastEnd;
+            s.sstIter.emplace(files.lastLevel[lastFirst].get());
+            s.priority = nextPriority;
+        }
+
+        auto inRange = [&](std::string_view key) { return end.empty() || key < end; };
+        size_t steps = 0;
+
+        if (numSources == 1) {
+            auto& only = src[0];
+            if (!only.sstIter) {
+                only.memIter.seek(start);
+                while (only.memIter.valid()) {
+                    const auto key = only.memIter.key();
+                    if (!inRange(key)) {
+                        break;
+                    }
+                    if (!only.memIter.isTombstone()) {
+                        if (!fn(key, only.memIter.value())) {
+                            break;
+                        }
+                    }
+                    only.memIter.next();
+                    if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!only.trySeek(start)) {
+                return false;
+            }
+            while (only.valid()) {
+                const auto key = only.key();
+                if (!inRange(key)) {
+                    break;
+                }
+                const auto val = only.value();
+                if (!(val.size() == 1 && val[0] == '\0')) {
+                    if (!fn(key, val)) {
+                        break;
+                    }
+                }
+                if (!only.tryNext()) {
+                    return false;
+                }
+                if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        for (size_t i = 0; i < numSources; ++i) {
+            if (src[i].sstIter) {
+                if (!src[i].trySeek(start)) {
+                    return false;
+                }
+            } else {
+                src[i].memIter.seek(start);
+            }
+        }
+
+        static thread_local std::string tlCurrentKey;
+        while (true) {
+            SyncSource* winner = nullptr;
+            for (size_t i = 0; i < numSources; ++i) {
+                auto& source = src[i];
+                if (!source.valid()) {
+                    continue;
+                }
+                if (!winner) {
+                    winner = &source;
+                    continue;
+                }
+                const int c = source.key().compare(winner->key());
+                if (c < 0 || (c == 0 && source.priority < winner->priority)) {
+                    winner = &source;
+                }
+            }
+            if (!winner) {
+                return true;
+            }
+            const std::string_view winKey = winner->key();
+            if (!inRange(winKey)) {
+                return true;
+            }
+            if (!winner->isTombstone() && !fn(winKey, winner->value())) {
+                return true;
+            }
+            tlCurrentKey.assign(winKey);
+            for (size_t i = 0; i < numSources; ++i) {
+                auto& source = src[i];
+                if (source.valid() && source.key() == tlCurrentKey) {
+                    if (source.sstIter) {
+                        if (!source.tryNext()) {
+                            return false;
+                        }
+                    } else {
+                        source.memIter.next();
+                    }
+                }
+            }
+            if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                return false;
+            }
+        }
+    }
+
+    // Zero-coroutine synchronous descending scan over [start, end).
+    template <class Fn>
+    bool tryScanRangeReverseSync(std::string_view start, std::string_view end, Fn&& fn) const {
+        const bool memtableEmpty = memtable_->empty();
+        const bool immutableEmpty = !immutableMemtable_ || immutableMemtable_->empty();
+        const ReadSet& files = *readSet_;
+
+        auto mayIntersect = [&](const SSTableMetadata& meta) {
+            if (!end.empty() && !meta.minKey.empty() && meta.minKey >= end) {
+                return false;
+            }
+            if (!start.empty() && !meta.maxKey.empty() && meta.maxKey < start) {
+                return false;
+            }
+            return true;
+        };
+
+        size_t lastFirst = files.lastLevel.size();
+        size_t lastEnd = 0;
+        for (size_t i = 0; i < files.lastLevel.size(); ++i) {
+            if (mayIntersect(files.lastLevel[i]->metadata())) {
+                if (lastFirst == files.lastLevel.size()) {
+                    lastFirst = i;
+                }
+                lastEnd = i + 1;
+            }
+        }
+
+        size_t totalSources = (memtableEmpty ? 0 : 1) + (immutableEmpty ? 0 : 1) + (lastFirst < lastEnd ? 1 : 0);
+        for (const auto& reader : files.overlapping) {
+            if (mayIntersect(reader->metadata())) {
+                ++totalSources;
+            }
+        }
+        if (totalSources == 0) {
+            return true;
+        }
+        static constexpr size_t kMaxSyncSources = 8;
+        if (totalSources > kMaxSyncSources) {
+            return false;
+        }
+
+        struct SyncRevSource {
+            MemTable::Iterator memIter;
+            std::optional<SSTableReader::ReverseIterator> sstIter;
+            const std::vector<std::shared_ptr<SSTableReader>>* lastLevel = nullptr;
+            size_t runFirst = 0;
+            size_t runIdx = 0;
+            int priority = 0;
+
+            bool trySkipEmpty() {
+                while (!sstIter->valid() && runIdx > runFirst) {
+                    --runIdx;
+                    sstIter.emplace((*lastLevel)[runIdx].get());
+                    if (!sstIter->trySeekBefore({})) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            bool trySeekBefore(std::string_view bound) {
+                if (!sstIter->trySeekBefore(bound)) {
+                    return false;
+                }
+                return sstIter->valid() || runIdx <= runFirst || trySkipEmpty();
+            }
+            bool tryPrev() {
+                if (!sstIter->tryPrev()) {
+                    return false;
+                }
+                return sstIter->valid() || runIdx <= runFirst || trySkipEmpty();
+            }
+            bool valid() const { return sstIter ? sstIter->valid() : memIter.valid(); }
+            std::string_view key() const { return sstIter ? sstIter->key() : memIter.key(); }
+            std::string_view value() const { return sstIter ? sstIter->value() : memIter.value(); }
+            bool isTombstone() const {
+                if (sstIter) {
+                    const auto v = sstIter->value();
+                    return v.size() == 1 && v[0] == '\0';
+                }
+                return memIter.isTombstone();
+            }
+        };
+
+        std::array<SyncRevSource, kMaxSyncSources> src;
+        size_t numSources = 0;
+        if (!memtableEmpty) {
+            auto& s = src[numSources++];
+            s.memIter = memtable_->newIterator();
+            s.priority = 0;
+        }
+        int nextPriority = 1;
+        if (!immutableEmpty) {
+            auto& s = src[numSources++];
+            s.memIter = immutableMemtable_->newIterator();
+            s.priority = nextPriority++;
+        }
+        for (const auto& reader : files.overlapping) {
+            if (mayIntersect(reader->metadata())) {
+                auto& s = src[numSources++];
+                s.sstIter.emplace(reader.get());
+                s.priority = nextPriority;
+            }
+            ++nextPriority;
+        }
+        if (lastFirst < lastEnd) {
+            auto& s = src[numSources++];
+            s.lastLevel = &files.lastLevel;
+            s.runFirst = lastFirst;
+            s.runIdx = lastEnd - 1;
+            s.sstIter.emplace(files.lastLevel[lastEnd - 1].get());
+            s.priority = nextPriority;
+        }
+
+        size_t steps = 0;
+        if (numSources == 1) {
+            auto& only = src[0];
+            if (!only.sstIter) {
+                only.memIter.seekBefore(end);
+                while (only.memIter.valid()) {
+                    const auto key = only.memIter.key();
+                    if (key < start) {
+                        break;
+                    }
+                    if (!only.memIter.isTombstone()) {
+                        if (!fn(key, only.memIter.value())) {
+                            break;
+                        }
+                    }
+                    only.memIter.prev();
+                    if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!only.trySeekBefore(end)) {
+                return false;
+            }
+            while (only.valid()) {
+                const auto key = only.key();
+                if (key < start) {
+                    break;
+                }
+                const auto val = only.value();
+                if (!(val.size() == 1 && val[0] == '\0')) {
+                    if (!fn(key, val)) {
+                        break;
+                    }
+                }
+                if (!only.tryPrev()) {
+                    return false;
+                }
+                if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        for (size_t i = 0; i < numSources; ++i) {
+            if (src[i].sstIter) {
+                if (!src[i].trySeekBefore(end)) {
+                    return false;
+                }
+            } else {
+                src[i].memIter.seekBefore(end);
+            }
+        }
+
+        static thread_local std::string tlCurrentRevKey;
+        while (true) {
+            SyncRevSource* winner = nullptr;
+            for (size_t i = 0; i < numSources; ++i) {
+                auto& source = src[i];
+                if (!source.valid()) {
+                    continue;
+                }
+                if (!winner) {
+                    winner = &source;
+                    continue;
+                }
+                const int c = source.key().compare(winner->key());
+                if (c > 0 || (c == 0 && source.priority < winner->priority)) {
+                    winner = &source;
+                }
+            }
+            if (!winner) {
+                return true;
+            }
+            const std::string_view winKey = winner->key();
+            if (winKey < start) {
+                return true;
+            }
+            if (!winner->isTombstone() && !fn(winKey, winner->value())) {
+                return true;
+            }
+            tlCurrentRevKey.assign(winKey);
+            for (size_t i = 0; i < numSources; ++i) {
+                auto& source = src[i];
+                if (source.valid() && source.key() == tlCurrentRevKey) {
+                    if (source.sstIter) {
+                        if (!source.tryPrev()) {
+                            return false;
+                        }
+                    } else {
+                        source.memIter.prev();
+                    }
+                }
+            }
+            if ((++steps & 31) == 0 && seastar::need_preempt()) [[unlikely]] {
+                return false;
+            }
+        }
+    }
 
     // --- Writes ---
     // A batch is atomic: one WAL record, applied to the memtable as a unit.

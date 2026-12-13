@@ -213,6 +213,40 @@ static bool storedDocumentMatches(const Matcher& matcher, std::string_view paylo
     return !parseJson(payload, doc) && matcher.matches(doc);
 }
 
+static void buildPartitionPrefixInto(std::string& out, std::string_view ns, std::string_view partition) {
+    const uint16_t v = vshardOf(ns, partition);
+    out.clear();
+    out.reserve(2 + ns.size() + 1 + partition.size() + 1);
+    out.push_back(static_cast<char>(v >> 8));
+    out.push_back(static_cast<char>(v & 0xFF));
+    out.append(ns);
+    out.push_back('\0');
+    out.append(partition);
+    out.push_back('\0');
+}
+
+static void buildTablePrefixInto(std::string& out, std::string_view prefix, std::string_view table) {
+    out.clear();
+    out.reserve(prefix.size() + 1 + table.size() + 1);
+    out.append(prefix);
+    out.push_back(kKindItem);
+    out.append(table);
+    out.push_back('\0');
+}
+
+static void buildPrefixEndInto(std::string& out, std::string_view prefix) {
+    out.clear();
+    size_t i = prefix.size();
+    while (i > 0 && static_cast<unsigned char>(prefix[i - 1]) == 0xFF) {
+        --i;
+    }
+    if (i == 0) {
+        return;
+    }
+    out.assign(prefix.data(), i);
+    out.back() = static_cast<char>(static_cast<unsigned char>(out.back()) + 1);
+}
+
 static void buildItemKeyInto(std::string& out, std::string_view ns, std::string_view partition, std::string_view table,
                              std::string_view sortKey) {
     const uint16_t v = vshardOf(ns, partition);
@@ -284,24 +318,107 @@ seastar::future<std::optional<Item>> DocStore::get(ItemAddr addr) {
     return getSlow(lsm_.get(tlKey));
 }
 
+seastar::future<WriteResult> DocStore::finishWriteResultSlow(PartitionLocks::Holder lock, WriteResult result,
+                                                             seastar::future<> wbFut) {
+    {
+        auto held = std::move(lock);
+        co_await std::move(wbFut);
+    }
+    co_await syncIfConfigured();
+    co_return result;
+}
+
 seastar::future<WriteResult> DocStore::put(ItemAddr addr, ValueFormat format, std::string_view payload,
                                            Condition condition) {
-    WriteResult result;
     if (!open_) {
+        WriteResult result;
         result.status = Status::Unavailable;
-        co_return result;
+        return seastar::make_ready_future<WriteResult>(std::move(result));
     }
     if (auto err = checkAddr(addr, true)) {
+        WriteResult result;
         result.status = Status::BadRequest;
         result.error = std::move(*err);
-        co_return result;
+        return seastar::make_ready_future<WriteResult>(std::move(result));
     }
     if (payload.size() > timestar::config().docstore.max_item_bytes) {
+        WriteResult result;
         result.status = Status::TooLarge;
         result.error = "The item exceeds docstore.max_item_bytes";
-        co_return result;
+        return seastar::make_ready_future<WriteResult>(std::move(result));
     }
 
+    static thread_local std::string tlPrefix;
+    static thread_local std::string tlKey;
+    buildPartitionPrefixInto(tlPrefix, addr.ns, addr.partition);
+    if (!locks_.isLocked(tlPrefix)) {
+        buildItemKeyInto(tlKey, addr.ns, addr.partition, addr.table, addr.sortKey);
+        std::string_view rawVal;
+        bool rawFound = false;
+        if (lsm_.tryGetView(tlKey, rawVal, rawFound)) {
+            std::string canonical;
+            if (format == ValueFormat::JsonDoc && !isCanonicalJson(payload)) {
+                Json doc;
+                if (auto err = parseJson(payload, doc)) {
+                    WriteResult result;
+                    result.status = Status::BadRequest;
+                    result.error = "Invalid JSON: " + *err;
+                    return seastar::make_ready_future<WriteResult>(std::move(result));
+                }
+                canonical = writeJson(doc);
+                payload = canonical;
+            }
+            std::optional<ValueView> prev = rawFound ? decodeValue(rawVal) : std::nullopt;
+            bool ok = true;
+            switch (condition.kind) {
+                case Condition::Kind::None:
+                    break;
+                case Condition::Kind::IfAbsent:
+                    ok = !prev.has_value();
+                    break;
+                case Condition::Kind::IfRev:
+                    ok = prev.has_value() && prev->rev == condition.rev;
+                    break;
+                case Condition::Kind::IfDocMatch:
+                    ok = prev && prev->format == ValueFormat::JsonDoc && condition.match &&
+                         storedDocumentMatches(*condition.match, prev->payload);
+                    break;
+            }
+            WriteResult result;
+            if (!ok) {
+                ++stats_.conditionFailures;
+                result.status = Status::ConditionFailed;
+                result.existed = prev.has_value();
+                result.rev = prev ? prev->rev : 0;
+                return seastar::make_ready_future<WriteResult>(std::move(result));
+            }
+            result.existed = prev.has_value();
+            result.rev = prev ? prev->rev + 1 : 1;
+            index::IndexWriteBatch batch;
+            batch.put(std::string(tlKey), encodeValue(format, result.rev, payload));
+            auto wbFut = lsm_.writeBatch(std::move(batch));
+            ++stats_.puts;
+            if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+                if (seastar::need_preempt()) [[unlikely]] {
+                    return seastar::maybe_yield().then([r = std::move(result)]() mutable { return std::move(r); });
+                }
+                return seastar::make_ready_future<WriteResult>(std::move(result));
+            }
+            PartitionLocks::Holder lock;
+            if (!wbFut.available()) {
+                if (auto acquired = locks_.tryAcquire(tlPrefix)) {
+                    lock = std::move(*acquired);
+                }
+            }
+            return finishWriteResultSlow(std::move(lock), std::move(result), std::move(wbFut));
+        }
+    }
+    return putSlow(addr, format, payload, condition);
+}
+
+seastar::future<WriteResult> DocStore::putSlow(ItemAddr addr, ValueFormat format, std::string_view payload,
+                                               Condition condition) {
+    WriteResult result;
     std::string canonical;
     if (format == ValueFormat::JsonDoc && !isCanonicalJson(payload)) {
         // Not already in canonical form (see doc_canonical.hpp): parse and
@@ -367,16 +484,78 @@ seastar::future<WriteResult> DocStore::put(ItemAddr addr, ValueFormat format, st
 }
 
 seastar::future<WriteResult> DocStore::remove(ItemAddr addr, Condition condition) {
-    WriteResult result;
     if (!open_) {
+        WriteResult result;
         result.status = Status::Unavailable;
-        co_return result;
+        return seastar::make_ready_future<WriteResult>(std::move(result));
     }
     if (auto err = checkAddr(addr, true)) {
+        WriteResult result;
         result.status = Status::BadRequest;
         result.error = std::move(*err);
-        co_return result;
+        return seastar::make_ready_future<WriteResult>(std::move(result));
     }
+    static thread_local std::string tlPrefix;
+    static thread_local std::string tlKey;
+    buildPartitionPrefixInto(tlPrefix, addr.ns, addr.partition);
+    if (!locks_.isLocked(tlPrefix)) {
+        buildItemKeyInto(tlKey, addr.ns, addr.partition, addr.table, addr.sortKey);
+        std::string_view rawVal;
+        bool rawFound = false;
+        if (lsm_.tryGetView(tlKey, rawVal, rawFound)) {
+            std::optional<ValueView> prev = rawFound ? decodeValue(rawVal) : std::nullopt;
+            bool ok = true;
+            switch (condition.kind) {
+                case Condition::Kind::None:
+                    break;
+                case Condition::Kind::IfAbsent:
+                    ok = !prev.has_value();
+                    break;
+                case Condition::Kind::IfRev:
+                    ok = prev.has_value() && prev->rev == condition.rev;
+                    break;
+                case Condition::Kind::IfDocMatch:
+                    ok = prev && prev->format == ValueFormat::JsonDoc && condition.match &&
+                         storedDocumentMatches(*condition.match, prev->payload);
+                    break;
+            }
+            WriteResult result;
+            if (!ok) {
+                ++stats_.conditionFailures;
+                result.status = Status::ConditionFailed;
+                result.existed = prev.has_value();
+                result.rev = prev ? prev->rev : 0;
+                return seastar::make_ready_future<WriteResult>(std::move(result));
+            }
+            result.existed = prev.has_value();
+            if (!prev) {
+                return seastar::make_ready_future<WriteResult>(std::move(result));
+            }
+            result.rev = prev->rev;
+            index::IndexWriteBatch batch;
+            batch.remove(std::string(tlKey));
+            auto wbFut = lsm_.writeBatch(std::move(batch));
+            ++stats_.removes;
+            if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+                if (seastar::need_preempt()) [[unlikely]] {
+                    return seastar::maybe_yield().then([r = std::move(result)]() mutable { return std::move(r); });
+                }
+                return seastar::make_ready_future<WriteResult>(std::move(result));
+            }
+            PartitionLocks::Holder lock;
+            if (!wbFut.available()) {
+                if (auto acquired = locks_.tryAcquire(tlPrefix)) {
+                    lock = std::move(*acquired);
+                }
+            }
+            return finishWriteResultSlow(std::move(lock), std::move(result), std::move(wbFut));
+        }
+    }
+    return removeSlow(addr, condition);
+}
+
+seastar::future<WriteResult> DocStore::removeSlow(ItemAddr addr, Condition condition) {
+    WriteResult result;
     const auto prefix = partitionPrefix(addr.ns, addr.partition);
     auto key = itemKey(prefix, addr.table, addr.sortKey);
     {
@@ -432,10 +611,62 @@ seastar::future<WriteResult> DocStore::remove(ItemAddr addr, Condition condition
 seastar::future<RangePage> DocStore::range(std::string_view ns, std::string_view partition, std::string_view table,
                                            std::string_view sortKeyPrefix, std::optional<std::string> after,
                                            uint64_t limitItems, uint64_t limitBytes) {
-    RangePage page;
     if (!open_ || checkAddr(ItemAddr{ns, partition, table, sortKeyPrefix}, true)) {
-        co_return page;
+        return seastar::make_ready_future<RangePage>();
     }
+    static thread_local std::string tlPrefix;
+    static thread_local std::string tlTp;
+    static thread_local std::string tlStart;
+    static thread_local std::string tlEnd;
+    static thread_local std::string tlResume;
+    buildPartitionPrefixInto(tlPrefix, ns, partition);
+    buildTablePrefixInto(tlTp, tlPrefix, table);
+    tlStart.assign(tlTp);
+    tlStart.append(sortKeyPrefix);
+    buildPrefixEndInto(tlEnd, tlStart);
+    if (after) {
+        tlResume.assign(tlTp);
+        tlResume.append(*after);
+        tlResume.push_back('\0');
+        if (tlResume > tlStart) {
+            tlStart.swap(tlResume);
+        }
+    }
+    RangePage page;
+    uint64_t bytes = 0;
+    const size_t tpLen = tlTp.size();
+    const bool done = lsm_.tryScanRangeSync(tlStart, tlEnd, [&](std::string_view key, std::string_view value) {
+        auto view = decodeValue(value);
+        if (!view) {
+            return true;
+        }
+        RangeItem item;
+        item.sortKey.assign(key.substr(tpLen));
+        item.format = view->format;
+        item.rev = view->rev;
+        item.payload.assign(view->payload);
+        bytes += item.sortKey.size() + item.payload.size();
+        page.items.push_back(std::move(item));
+        if ((limitItems && page.items.size() >= limitItems) || (limitBytes && bytes >= limitBytes)) {
+            page.more = true;
+            return false;
+        }
+        return true;
+    });
+    if (done) {
+        ++stats_.rangeReads;
+        if (seastar::need_preempt()) [[unlikely]] {
+            return seastar::maybe_yield().then([p = std::move(page)]() mutable { return std::move(p); });
+        }
+        return seastar::make_ready_future<RangePage>(std::move(page));
+    }
+    return rangeSlow(ns, partition, table, sortKeyPrefix, std::move(after), limitItems, limitBytes);
+}
+
+seastar::future<RangePage> DocStore::rangeSlow(std::string_view ns, std::string_view partition, std::string_view table,
+                                               std::string_view sortKeyPrefix, std::optional<std::string> after,
+                                               uint64_t limitItems, uint64_t limitBytes) {
+    RangePage page;
     ++stats_.rangeReads;
     const auto tp = tablePrefix(partitionPrefix(ns, partition), table);
     std::string start;
@@ -816,6 +1047,123 @@ seastar::future<QueryPage> DocStore::queryDocuments(std::string_view ns, std::st
         }
         return queryPinnedSlow(matcher, lsm_.get(tlKey));
     }
+
+    // Zero-coroutine synchronous scan fast path when no index is eligible, the
+    // collection is small/untracked (so preemption won't discard a long scan),
+    // and all SSTable blocks hit BlockCache.
+    static thread_local std::string tlPrefix;
+    static thread_local std::string tlTp;
+    static thread_local std::string tlStart;
+    static thread_local std::string tlEnd;
+    buildPartitionPrefixInto(tlPrefix, ns, collection);
+    auto state = findCollection(tlPrefix);
+    const bool mayUseIndex = options.allowIndex && state && !state->indexes.empty();
+    const bool knownLarge = state && state->approxDocs > 256 && (options.limit == 0 || options.limit > 256);
+    if (!mayUseIndex && !knownLarge) {
+        buildTablePrefixInto(tlTp, tlPrefix, {});
+        buildPrefixEndInto(tlEnd, tlTp);
+        tlStart.assign(tlTp);
+        if (options.after) {
+            tlStart.append(*options.after);
+            tlStart.push_back('\0');
+        }
+        const size_t tpLen = tlTp.size();
+        const auto& cfg = timestar::config().docstore;
+        const bool sample = state != nullptr && cfg.index_mode != "off" && !matcher.empty();
+        const size_t conditionCount = matcher.conditions().size();
+        static constexpr uint64_t kStatsStride = 8;
+        std::array<uint64_t, 8> inlineSampled{};
+        std::vector<uint64_t> overflowSampled;
+        uint64_t* sampledMatches = inlineSampled.data();
+        if (sample && conditionCount > inlineSampled.size()) {
+            overflowSampled.assign(conditionCount, 0);
+            sampledMatches = overflowSampled.data();
+        }
+        uint64_t sampled = 0;
+
+        QueryPage page;
+        page.explain.route = "scan";
+        if (matcher.empty()) {
+            if (state && state->approxBytes > 0) {
+                page.documents.reserve(static_cast<size_t>(
+                    std::min<uint64_t>(state->approxBytes + state->approxDocs, options.pageBytes)));
+            } else {
+                page.documents.reserve(2048);
+            }
+        }
+        uint64_t returnedBytes = 0;
+        uint64_t skipped = 0;
+        const bool done = lsm_.tryScanRangeSync(tlStart, tlEnd, [&](std::string_view key, std::string_view value) {
+            auto view = decodeValue(value);
+            if (!view || view->format != ValueFormat::JsonDoc) {
+                return true;
+            }
+            const std::string_view id = key.substr(tpLen);
+            ++page.explain.examined;
+            page.explain.examinedBytes += view->payload.size();
+
+            Json doc;
+            bool parsed = false;
+            bool matched = false;
+            if (sample && (page.explain.examined % kStatsStride == 0)) {
+                ++sampled;
+                bool allMatched = true;
+                for (size_t i = 0; i < conditionCount; ++i) {
+                    auto decided = matcher.conditionMatchesRaw(i, view->payload);
+                    if (!decided) {
+                        if (!parsed && parseJson(view->payload, doc)) {
+                            allMatched = false;
+                            break;
+                        }
+                        parsed = true;
+                        decided = matcher.conditionMatches(i, doc);
+                    }
+                    if (*decided) {
+                        ++sampledMatches[i];
+                    } else {
+                        allMatched = false;
+                    }
+                }
+                matched = allMatched;
+            } else {
+                matched = evaluateDocument(matcher, view->payload, false, doc, parsed, skipped);
+            }
+            if (matched) {
+                returnedBytes += view->payload.size();
+                appendDoc(page.documents, page.count, view->payload);
+            }
+            if ((options.limit && page.count >= options.limit) || returnedBytes >= options.pageBytes ||
+                page.explain.examinedBytes >= options.scanBytes) {
+                page.more = true;
+                page.nextAfter.assign(id);
+                return false;
+            }
+            return true;
+        });
+        if (done) {
+            page.explain.returned = page.count;
+            stats_.docsExamined += page.explain.examined;
+            stats_.docsReturned += page.count;
+            stats_.docsSkippedByNeedle += skipped;
+            if (state != nullptr ||
+                (!options.after.has_value() && page.explain.examinedBytes >= cfg.index_min_collection_bytes &&
+                 cfg.index_mode != "off")) {
+                std::vector<uint64_t> perCondition;
+                if (sample && sampled > 0) {
+                    perCondition.resize(conditionCount);
+                    for (size_t i = 0; i < conditionCount; ++i) {
+                        perCondition[i] = sampledMatches[i] * page.explain.examined / sampled;
+                    }
+                }
+                recordScan(tlPrefix, ns, collection, matcher, page.explain.examined, page.explain.examinedBytes,
+                           perCondition, !page.more, !options.after.has_value());
+            }
+            if (seastar::need_preempt()) [[unlikely]] {
+                return seastar::maybe_yield().then([p = std::move(page)]() mutable { return std::move(p); });
+            }
+            return seastar::make_ready_future<QueryPage>(std::move(page));
+        }
+    }
     return queryDocumentsSlow(ns, collection, matcher, options);
 }
 
@@ -837,8 +1185,150 @@ seastar::future<QueryPage> DocStore::queryDocumentsSlow(std::string_view ns, std
     co_return page;
 }
 
+seastar::future<DocWriteResult> DocStore::finishDocWriteSlow(PartitionLocks::Holder lock, DocWriteResult result,
+                                                             seastar::future<> wbFut) {
+    {
+        auto held = std::move(lock);
+        co_await std::move(wbFut);
+    }
+    if (result.written > 0) {
+        co_await syncIfConfigured();
+    }
+    co_return result;
+}
+
 seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, std::string_view collection,
                                                           std::string_view body) {
+    auto failReady = [](Status status, std::string message) {
+        DocWriteResult r;
+        r.status = status;
+        r.error = std::move(message);
+        return seastar::make_ready_future<DocWriteResult>(std::move(r));
+    };
+    if (!open_) {
+        return failReady(Status::Unavailable, "The document store is not open");
+    }
+    if (auto err = checkAddr(ItemAddr{ns, collection, {}, {}}, false)) {
+        return failReady(Status::BadRequest, std::move(*err));
+    }
+
+    // Zero-coroutine fast path for canonical single-document insert when the
+    // collection partition is uncontended and LSM lookup hits cache/memtable.
+    static thread_local std::vector<std::string_view> tlSpans;
+    tlSpans.clear();
+    if (splitCanonicalInsertBody(body, tlSpans) && tlSpans.size() == 1) {
+        static const std::vector<std::string> kIdPath = {"\"id\""};
+        const std::string_view span = tlSpans[0];
+        const raw::Value idValue = raw::lookup(span, kIdPath);
+        static thread_local std::string tlIdScratch;
+        std::string_view idView;
+        std::string mintedIdStr;
+        std::string ownedText;
+        bool mintedId = false;
+        bool usable = false;
+        if (idValue.kind == raw::Kind::String && !idValue.text.empty()) {
+            if (auto bytes = raw::stringBytes(idValue, tlIdScratch)) {
+                idView = *bytes;
+                usable = true;
+            }
+        } else if (idValue.kind == raw::Kind::Missing) {
+            mintedIdStr = newUuid();
+            mintedId = true;
+            idView = mintedIdStr;
+            ownedText.reserve(span.size() + 48);
+            ownedText.assign(span.substr(0, span.size() - 1));
+            if (span.size() > 2) {
+                ownedText.push_back(',');
+            }
+            ownedText.append("\"id\":\"");
+            ownedText.append(mintedIdStr);
+            ownedText.append("\"}");
+            usable = true;
+        }
+        if (usable) {
+            const std::string_view json = ownedText.empty() ? span : std::string_view(ownedText);
+            if (idView.size() > kMaxSortKeyBytes) {
+                return failReady(Status::BadRequest, "A document id is at most 1024 bytes");
+            }
+            if (json.size() > timestar::config().docstore.max_item_bytes) {
+                return failReady(Status::TooLarge, "A document exceeds docstore.max_item_bytes");
+            }
+            static thread_local std::string tlPrefix;
+            static thread_local std::string tlKey;
+            buildPartitionPrefixInto(tlPrefix, ns, collection);
+            if (!locks_.isLocked(tlPrefix)) {
+                buildItemKeyInto(tlKey, ns, collection, {}, idView);
+                std::string_view rawVal;
+                bool rawFound = false;
+                const bool cacheHit = mintedId || lsm_.tryGetView(tlKey, rawVal, rawFound);
+                if (cacheHit) {
+                    ++stats_.docInserts;
+                    DocWriteResult result;
+                    result.count = 1;
+                    if (!ownedText.empty()) {
+                        result.documents = std::move(ownedText);
+                    } else {
+                        result.documents.assign(span);
+                    }
+                    const std::string_view finalJson(result.documents);
+                    std::optional<ValueView> prev = rawFound ? decodeValue(rawVal) : std::nullopt;
+                    const bool prevIsJson = prev && prev->format == ValueFormat::JsonDoc;
+                    if (prevIsJson && prev->payload == finalJson) {
+                        return seastar::make_ready_future<DocWriteResult>(std::move(result));
+                    }
+                    const uint64_t rev = prev ? prev->rev + 1 : 1;
+                    auto state = findCollection(tlPrefix);
+                    const bool indexed = state && state->hasMaintainedIndexes();
+                    const bool watched = feed_.watched(tlPrefix);
+                    index::IndexWriteBatch batch;
+                    batch.reserve(indexed ? 1 + state->indexes.size() * 2 : 1);
+                    if (indexed) {
+                        maintainIndexes(*state, tlPrefix, idView,
+                                        prevIsJson ? std::optional<std::string_view>(prev->payload) : std::nullopt,
+                                        finalJson, batch);
+                    }
+                    batch.put(std::string(tlKey), encodeValue(ValueFormat::JsonDoc, rev, finalJson));
+                    result.written = 1;
+                    if (state && !prev) {
+                        ++state->approxDocs;
+                    }
+                    auto wbFut = lsm_.writeBatch(std::move(batch));
+                    if (watched) {
+                        std::vector<ChangeEvent> events;
+                        events.reserve(1);
+                        ChangeEvent ev;
+                        ev.op = prev ? ChangeOp::Update : ChangeOp::Insert;
+                        ev.id.assign(idView);
+                        ev.document.assign(finalJson);
+                        if (prev) {
+                            ev.previous.assign(prev->payload);
+                        }
+                        events.push_back(std::move(ev));
+                        publish(tlPrefix, events);
+                    }
+                    if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+                        if (seastar::need_preempt()) [[unlikely]] {
+                            return seastar::maybe_yield().then(
+                                [r = std::move(result)]() mutable { return std::move(r); });
+                        }
+                        return seastar::make_ready_future<DocWriteResult>(std::move(result));
+                    }
+                    PartitionLocks::Holder lock;
+                    if (!wbFut.available()) {
+                        if (auto acquired = locks_.tryAcquire(tlPrefix)) {
+                            lock = std::move(*acquired);
+                        }
+                    }
+                    return finishDocWriteSlow(std::move(lock), std::move(result), std::move(wbFut));
+                }
+            }
+        }
+    }
+    return insertDocumentsSlow(ns, collection, body);
+}
+
+seastar::future<DocWriteResult> DocStore::insertDocumentsSlow(std::string_view ns, std::string_view collection,
+                                                              std::string_view body) {
     DocWriteResult result;
     auto fail = [&](Status status, std::string message) {
         result.status = status;
@@ -847,12 +1337,6 @@ seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, s
         result.count = 0;
         return result;
     };
-    if (!open_) {
-        co_return fail(Status::Unavailable, "The document store is not open");
-    }
-    if (auto err = checkAddr(ItemAddr{ns, collection, {}, {}}, false)) {
-        co_return fail(Status::BadRequest, std::move(*err));
-    }
     // Each document as it will be stored: its id and its canonical text. The
     // text is a view into the request body when the fast route applies, and
     // owned otherwise (or when an id had to be added).
@@ -1012,11 +1496,19 @@ seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, s
             }
             auto key = itemKey(prefix, {}, p.id);
             const std::string_view json = p.text();
+            std::string_view rawVal;
+            bool rawFound = false;
             std::optional<std::string> stored;
             if (!p.mintedId) {
-                stored = co_await lsm_.get(key);
+                if (!lsm_.tryGetView(key, rawVal, rawFound)) {
+                    stored = co_await lsm_.get(key);
+                    if (stored) {
+                        rawVal = *stored;
+                        rawFound = true;
+                    }
+                }
             }
-            std::optional<ValueView> prev = stored ? decodeValue(*stored) : std::nullopt;
+            std::optional<ValueView> prev = rawFound ? decodeValue(rawVal) : std::nullopt;
             const bool prevIsJson = prev && prev->format == ValueFormat::JsonDoc;
             if (prevIsJson && prev->payload == json) {
                 continue;  // unchanged: nothing to write, nothing to announce
@@ -1062,6 +1554,111 @@ seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, s
 
 seastar::future<DocWriteResult> DocStore::updateDocuments(std::string_view ns, std::string_view collection,
                                                           const Matcher& matcher, const Updater& updater) {
+    auto failReady = [](Status status, std::string message) {
+        DocWriteResult r;
+        r.status = status;
+        r.error = std::move(message);
+        return seastar::make_ready_future<DocWriteResult>(std::move(r));
+    };
+    if (!open_) {
+        return failReady(Status::Unavailable, "The document store is not open");
+    }
+    if (auto err = checkAddr(ItemAddr{ns, collection, {}, {}}, false)) {
+        return failReady(Status::BadRequest, std::move(*err));
+    }
+
+    // Zero-coroutine fast path for pinned-id text-capable updates when the
+    // partition is uncontended and the document hits MemTable/BlockCache.
+    if (const auto& pinned = matcher.pinnedId(); pinned && updater.textCapable()) {
+        const std::string& id = *pinned;
+        if (id.empty() || id.size() > kMaxSortKeyBytes) {
+            ++stats_.docUpdates;
+            return seastar::make_ready_future<DocWriteResult>();
+        }
+        static thread_local std::string tlPrefix;
+        static thread_local std::string tlKey;
+        buildPartitionPrefixInto(tlPrefix, ns, collection);
+        if (!locks_.isLocked(tlPrefix)) {
+            buildItemKeyInto(tlKey, ns, collection, {}, id);
+            std::string_view rawVal;
+            bool rawFound = false;
+            if (lsm_.tryGetView(tlKey, rawVal, rawFound)) {
+                if (!rawFound) {
+                    ++stats_.docUpdates;
+                    return seastar::make_ready_future<DocWriteResult>();
+                }
+                auto view = decodeValue(rawVal);
+                if (!view || view->format != ValueFormat::JsonDoc) {
+                    ++stats_.docUpdates;
+                    return seastar::make_ready_future<DocWriteResult>();
+                }
+                Json doc;
+                bool parsed = false;
+                uint64_t prefiltered = 0;
+                if (!evaluateDocument(matcher, view->payload, false, doc, parsed, prefiltered)) {
+                    ++stats_.docUpdates;
+                    ++stats_.docsExamined;
+                    return seastar::make_ready_future<DocWriteResult>();
+                }
+                const int64_t now = nowMs();
+                DocWriteResult result;
+                result.documents.reserve(view->payload.size() + 64);
+                if (updater.applyToText(view->payload, now, result.documents)) {
+                    ++stats_.docUpdates;
+                    ++stats_.docsExamined;
+                    ++stats_.docsReturned;
+                    if (result.documents.size() > timestar::config().docstore.max_item_bytes) {
+                        return failReady(Status::TooLarge, "An updated document exceeds docstore.max_item_bytes");
+                    }
+                    result.count = 1;
+                    if (result.documents == view->payload) {
+                        return seastar::make_ready_future<DocWriteResult>(std::move(result));
+                    }
+                    auto state = findCollection(tlPrefix);
+                    const bool indexed = state && state->hasMaintainedIndexes();
+                    const bool watched = feed_.watched(tlPrefix);
+                    index::IndexWriteBatch batch;
+                    batch.reserve(indexed ? 1 + state->indexes.size() * 2 : 1);
+                    if (indexed) {
+                        maintainIndexes(*state, tlPrefix, id, view->payload, std::string_view(result.documents), batch);
+                    }
+                    batch.put(std::string(tlKey), encodeValue(ValueFormat::JsonDoc, view->rev + 1, result.documents));
+                    result.written = 1;
+                    if (watched) {
+                        std::vector<ChangeEvent> events;
+                        events.reserve(1);
+                        ChangeEvent ev;
+                        ev.op = ChangeOp::Update;
+                        ev.id = id;
+                        ev.document = result.documents;
+                        ev.previous.assign(view->payload);
+                        events.push_back(std::move(ev));
+                        publish(tlPrefix, events);
+                    }
+                    auto wbFut = lsm_.writeBatch(std::move(batch));
+                    if (wbFut.available() && !wbFut.failed() && !syncAlways_) {
+                        if (seastar::need_preempt()) [[unlikely]] {
+                            return seastar::maybe_yield().then(
+                                [r = std::move(result)]() mutable { return std::move(r); });
+                        }
+                        return seastar::make_ready_future<DocWriteResult>(std::move(result));
+                    }
+                    PartitionLocks::Holder lock;
+                    if (!wbFut.available()) {
+                        if (auto acquired = locks_.tryAcquire(tlPrefix)) {
+                            lock = std::move(*acquired);
+                        }
+                    }
+                    return finishDocWriteSlow(std::move(lock), std::move(result), std::move(wbFut));
+                }
+            }
+        }
+    }
+    return updateDocumentsSlow(ns, collection, matcher, updater);
+}
+
+seastar::future<DocWriteResult> DocStore::updateDocumentsSlow(std::string_view ns, std::string_view collection,
+                                                              const Matcher& matcher, const Updater& updater) {
     DocWriteResult result;
     auto fail = [&](Status status, std::string message) {
         result.status = status;
@@ -1071,12 +1668,6 @@ seastar::future<DocWriteResult> DocStore::updateDocuments(std::string_view ns, s
         result.written = 0;
         return result;
     };
-    if (!open_) {
-        co_return fail(Status::Unavailable, "The document store is not open");
-    }
-    if (auto err = checkAddr(ItemAddr{ns, collection, {}, {}}, false)) {
-        co_return fail(Status::BadRequest, std::move(*err));
-    }
     ++stats_.docUpdates;
     const auto prefix = partitionPrefix(ns, collection);
     const auto maxItem = timestar::config().docstore.max_item_bytes;

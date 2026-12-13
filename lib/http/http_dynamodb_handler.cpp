@@ -229,8 +229,7 @@ void loadPlaceholders(const JsonObject& obj, Placeholders& ph) {
             validation("ExpressionAttributeNames must not be empty");
         }
         ph.namesSupplied = true;
-        ph.names.reserve(map.size());
-        ph.nameUsed.reserve(map.size());
+        ph.reserveNames(map.size());
         for (const auto& [placeholder, name] : map) {
             const auto* s = name.get_if<std::string>();
             if (!s) {
@@ -252,8 +251,7 @@ void loadPlaceholders(const JsonObject& obj, Placeholders& ph) {
             validation("ExpressionAttributeValues must not be empty");
         }
         ph.valuesSupplied = true;
-        ph.values.reserve(map.size());
-        ph.valueUsed.reserve(map.size());
+        ph.reserveValues(map.size());
         for (const auto& [placeholder, value] : map) {
             if (placeholder.size() < 2 || placeholder[0] != ':') {
                 validation("ExpressionAttributeValues contains invalid key: Syntax error; key: \"" + placeholder +
@@ -403,8 +401,10 @@ bool quickTyped(std::string_view typed, AttrValue& out) {
 // The attributes of a directly written item that the table's declaration
 // names: its key and its index keys. That is everything a put reads of the
 // new item, so the full attribute map is never built.
-AttrValue declaredAttributes(const TableSchema& schema, const LiftedItem& direct) {
-    AttrValue out = AttrValue::ofMap();
+void fillDeclaredAttributes(const TableSchema& schema, const LiftedItem& direct, AttrValue& out) {
+    out.type = AttrType::Map;
+    out.map.clear();
+    out.map.reserve(2 + schema.indexes.size() * 2);
     const auto add = [&](const std::string& name) {
         if (out.find(name)) {
             return;
@@ -433,6 +433,11 @@ AttrValue declaredAttributes(const TableSchema& schema, const LiftedItem& direct
             add(index.range.name);
         }
     }
+}
+
+AttrValue declaredAttributes(const TableSchema& schema, const LiftedItem& direct) {
+    AttrValue out = AttrValue::ofMap();
+    fillDeclaredAttributes(schema, direct, out);
     return out;
 }
 
@@ -1146,6 +1151,46 @@ seastar::future<Response> batchWriteItem(TableOps& ops, std::string_view ns, con
     co_return r;
 }
 
+Response transactResponse(bool committed, const std::vector<WriteOutcome>& outcomes) {
+    Response r;
+    if (committed) {
+        r.body = "{}";
+        return r;
+    }
+
+    std::string reasons = ",\"CancellationReasons\":[";
+    std::string codes;
+    for (size_t i = 0; i < outcomes.size(); ++i) {
+        const auto& outcome = outcomes[i];
+        std::string_view code = "None";
+        std::string reason = "{\"Code\":\"None\"}";
+        if (outcome.status == WriteStatus::ConditionFailed) {
+            code = "ConditionalCheckFailed";
+            reason = "{\"Code\":\"ConditionalCheckFailed\",\"Message\":\"The conditional request failed\"";
+            if (!outcome.oldItem.empty()) {
+                reason.append(",\"Item\":").append(outcome.oldItem);
+            }
+            reason.push_back('}');
+        } else if (outcome.status != WriteStatus::Ok) {
+            code = "ValidationError";
+            reason = "{\"Code\":\"ValidationError\",\"Message\":";
+            appendJsonString(reason, outcome.status == WriteStatus::NoSuchTable
+                                         ? std::string("Cannot do operations on a non-existent table")
+                                         : outcome.error);
+            reason.push_back('}');
+        }
+        if (i > 0) {
+            reasons.push_back(',');
+            codes.append(", ");
+        }
+        reasons.append(reason);
+        codes.append(code);
+    }
+    reasons.push_back(']');
+    failWith(std::string(kDynamo) + "TransactionCanceledException",
+             "Transaction cancelled, please refer cancellation reasons for specific reasons [" + codes + "]", reasons);
+}
+
 seastar::future<Response> transactWriteItems(TableOps& ops, std::string_view ns, const JsonObject& obj,
                                              LiftedItems* lifted = nullptr) {
     checkAccounting(obj);
@@ -1197,43 +1242,7 @@ seastar::future<Response> transactWriteItems(TableOps& ops, std::string_view ns,
         actions.push_back(state->request);
     }
     const TransactResult result = co_await ops.transact(actions);
-    Response r;
-    if (result.committed) {
-        r.body = "{}";
-        co_return r;
-    }
-
-    std::string reasons = ",\"CancellationReasons\":[";
-    std::string codes;
-    for (size_t i = 0; i < result.outcomes.size(); ++i) {
-        const auto& outcome = result.outcomes[i];
-        std::string_view code = "None";
-        std::string reason = "{\"Code\":\"None\"}";
-        if (outcome.status == WriteStatus::ConditionFailed) {
-            code = "ConditionalCheckFailed";
-            reason = "{\"Code\":\"ConditionalCheckFailed\",\"Message\":\"The conditional request failed\"";
-            if (!outcome.oldItem.empty()) {
-                reason.append(",\"Item\":").append(outcome.oldItem);
-            }
-            reason.push_back('}');
-        } else if (outcome.status != WriteStatus::Ok) {
-            code = "ValidationError";
-            reason = "{\"Code\":\"ValidationError\",\"Message\":";
-            appendJsonString(reason, outcome.status == WriteStatus::NoSuchTable
-                                         ? std::string("Cannot do operations on a non-existent table")
-                                         : outcome.error);
-            reason.push_back('}');
-        }
-        if (i > 0) {
-            reasons.push_back(',');
-            codes.append(", ");
-        }
-        reasons.append(reason);
-        codes.append(code);
-    }
-    reasons.push_back(']');
-    failWith(std::string(kDynamo) + "TransactionCanceledException",
-             "Transaction cancelled, please refer cancellation reasons for specific reasons [" + codes + "]", reasons);
+    co_return transactResponse(result.committed, result.outcomes);
 }
 
 // ================================================================= tables
@@ -2281,8 +2290,6 @@ bool parseFastExprAttrNames(const char*& p, const char* end, Placeholders& place
         return false;  // empty -> general route for ValidationException
     }
     placeholders.namesSupplied = true;
-    placeholders.names.reserve(4);
-    placeholders.nameUsed.reserve(4);
     for (;;) {
         std::string_view k, v;
         if (!readPlainString(p, end, k) || k.size() < 2 || k[0] != '#') {
@@ -2297,10 +2304,8 @@ bool parseFastExprAttrNames(const char*& p, const char* end, Placeholders& place
         if (!readPlainString(p, end, v) || v.empty()) {
             return false;
         }
-        for (const auto& existing : placeholders.names) {
-            if (existing.first == k) {
-                return false;  // duplicate key -> general route
-            }
+        if (placeholders.hasName(k)) {
+            return false;  // duplicate key -> general route
         }
         placeholders.addName(std::string(k), std::string(v));
         skipWs(p, end);
@@ -2330,8 +2335,6 @@ bool parseFastScalarExprAttrValues(const char*& p, const char* end, Placeholders
         return false;  // empty -> general route for ValidationException
     }
     placeholders.valuesSupplied = true;
-    placeholders.values.reserve(4);
-    placeholders.valueUsed.reserve(4);
     for (;;) {
         std::string_view k;
         if (!readPlainString(p, end, k) || k.size() < 2 || k[0] != ':') {
@@ -2346,10 +2349,8 @@ bool parseFastScalarExprAttrValues(const char*& p, const char* end, Placeholders
         if (!readQuickScalarAttrValue(p, end, val)) {
             return false;
         }
-        for (const auto& existing : placeholders.values) {
-            if (existing.first == k) {
-                return false;  // duplicate key -> general route
-            }
+        if (placeholders.hasValue(k)) {
+            return false;  // duplicate key -> general route
         }
         placeholders.addValue(std::string(k), std::move(val));
         skipWs(p, end);
@@ -3058,6 +3059,282 @@ bool parseFastBatchWriteRest(std::string_view rest, FastBatchWriteRest& out) {
     }
 }
 
+struct FastTransactOp {
+    WriteRequest::Kind kind = WriteRequest::Kind::Put;
+    std::string_view tableName;
+    size_t itemPos = 0;
+    std::array<RawKeyAttr, 2> keyAttrs;
+    size_t keyCount = 0;
+    std::string_view updateExpr;
+    bool hasUpdateExpr = false;
+    std::string_view condExpr;
+    bool hasCondExpr = false;
+    Placeholders placeholders;
+    bool returnOldOnCondFail = false;
+};
+
+struct FastTransactWriteRest {
+    static constexpr size_t kMaxFastOps = 16;
+    std::array<FastTransactOp, kMaxFastOps> ops;
+    size_t opCount = 0;
+};
+
+bool parseFastTransactWriteRest(std::string_view text, bool hasLifted, FastTransactWriteRest& out) {
+    const char* p = text.data();
+    const char* const end = p + text.size();
+    skipWs(p, end);
+    if (p >= end || *p != '{') {
+        return false;
+    }
+    ++p;
+    skipWs(p, end);
+    if (p >= end || *p == '}') {
+        return false;
+    }
+    uint32_t seen = 0;
+    constexpr uint32_t kItems = 1u << 0;
+    constexpr uint32_t kCap = 1u << 1;
+    constexpr uint32_t kMetrics = 1u << 2;
+    out.opCount = 0;
+
+    for (;;) {
+        std::string_view field;
+        if (!readPlainString(p, end, field)) {
+            return false;
+        }
+        skipWs(p, end);
+        if (p >= end || *p != ':') {
+            return false;
+        }
+        ++p;
+        skipWs(p, end);
+
+        if (field == "TransactItems") {
+            if ((seen & kItems) || p >= end || *p != '[') {
+                return false;
+            }
+            ++p;
+            skipWs(p, end);
+            if (p >= end || *p == ']') {
+                return false;
+            }
+            for (;;) {
+                if (out.opCount >= FastTransactWriteRest::kMaxFastOps || p >= end || *p != '{') {
+                    return false;
+                }
+                ++p;
+                skipWs(p, end);
+                std::string_view kindStr;
+                if (!readPlainString(p, end, kindStr)) {
+                    return false;
+                }
+                FastTransactOp& op = out.ops[out.opCount];
+                if (kindStr == "Put") {
+                    op.kind = WriteRequest::Kind::Put;
+                } else if (kindStr == "Update") {
+                    op.kind = WriteRequest::Kind::Update;
+                } else if (kindStr == "Delete") {
+                    op.kind = WriteRequest::Kind::Delete;
+                } else if (kindStr == "ConditionCheck") {
+                    op.kind = WriteRequest::Kind::ConditionCheck;
+                } else {
+                    return false;
+                }
+                skipWs(p, end);
+                if (p >= end || *p != ':') {
+                    return false;
+                }
+                ++p;
+                skipWs(p, end);
+                if (p >= end || *p != '{') {
+                    return false;
+                }
+                ++p;
+                skipWs(p, end);
+                if (p >= end || *p == '}') {
+                    return false;
+                }
+
+                uint32_t aseen = 0;
+                constexpr uint32_t kATable = 1u << 0;
+                constexpr uint32_t kAItem = 1u << 1;
+                constexpr uint32_t kAKey = 1u << 2;
+                constexpr uint32_t kAUpd = 1u << 3;
+                constexpr uint32_t kACond = 1u << 4;
+                constexpr uint32_t kANames = 1u << 5;
+                constexpr uint32_t kAVals = 1u << 6;
+                constexpr uint32_t kARetFail = 1u << 7;
+
+                for (;;) {
+                    std::string_view af;
+                    if (!readPlainString(p, end, af)) {
+                        return false;
+                    }
+                    skipWs(p, end);
+                    if (p >= end || *p != ':') {
+                        return false;
+                    }
+                    ++p;
+                    skipWs(p, end);
+
+                    if (af == "TableName") {
+                        if ((aseen & kATable) || !readPlainString(p, end, op.tableName) ||
+                            op.tableName.starts_with("arn:") || !validTableName(op.tableName)) {
+                            return false;
+                        }
+                        aseen |= kATable;
+                    } else if (op.kind == WriteRequest::Kind::Put && af == "Item") {
+                        if (!hasLifted || (aseen & kAItem)) {
+                            return false;
+                        }
+                        auto [ptr, ec] = std::from_chars(p, end, op.itemPos);
+                        if (ec != std::errc{} || ptr == p) {
+                            return false;
+                        }
+                        p = ptr;
+                        aseen |= kAItem;
+                    } else if (op.kind != WriteRequest::Kind::Put && af == "Key") {
+                        if ((aseen & kAKey) || !readQuickKeyObject(p, end, op.keyAttrs, op.keyCount)) {
+                            return false;
+                        }
+                        aseen |= kAKey;
+                    } else if (op.kind == WriteRequest::Kind::Update && af == "UpdateExpression") {
+                        if (aseen & kAUpd) {
+                            return false;
+                        }
+                        if (!consumeLiteral(p, end, "null")) {
+                            if (!readPlainString(p, end, op.updateExpr)) {
+                                return false;
+                            }
+                            op.hasUpdateExpr = true;
+                        }
+                        aseen |= kAUpd;
+                    } else if (af == "ConditionExpression") {
+                        if (aseen & kACond) {
+                            return false;
+                        }
+                        if (!consumeLiteral(p, end, "null")) {
+                            if (!readPlainString(p, end, op.condExpr)) {
+                                return false;
+                            }
+                            op.hasCondExpr = true;
+                        }
+                        aseen |= kACond;
+                    } else if (af == "ExpressionAttributeNames") {
+                        if ((aseen & kANames) || !parseFastExprAttrNames(p, end, op.placeholders)) {
+                            return false;
+                        }
+                        aseen |= kANames;
+                    } else if (af == "ExpressionAttributeValues") {
+                        if ((aseen & kAVals) || !parseFastScalarExprAttrValues(p, end, op.placeholders)) {
+                            return false;
+                        }
+                        aseen |= kAVals;
+                    } else if (af == "ReturnValuesOnConditionCheckFailure") {
+                        if (aseen & kARetFail) {
+                            return false;
+                        }
+                        if (!consumeLiteral(p, end, "null")) {
+                            std::string_view v;
+                            if (!readPlainString(p, end, v)) {
+                                return false;
+                            }
+                            if (v == "ALL_OLD") {
+                                op.returnOldOnCondFail = true;
+                            } else if (v != "NONE") {
+                                return false;
+                            }
+                        }
+                        aseen |= kARetFail;
+                    } else {
+                        return false;
+                    }
+
+                    skipWs(p, end);
+                    if (p < end && *p == ',') {
+                        ++p;
+                        skipWs(p, end);
+                        continue;
+                    }
+                    if (p >= end || *p != '}') {
+                        return false;
+                    }
+                    ++p;
+                    break;
+                }
+
+                if (!(aseen & kATable)) {
+                    return false;
+                }
+                if (op.kind == WriteRequest::Kind::Put && !(aseen & kAItem)) {
+                    return false;
+                }
+                if (op.kind != WriteRequest::Kind::Put && !(aseen & kAKey)) {
+                    return false;
+                }
+                if (op.kind == WriteRequest::Kind::Update && !op.hasUpdateExpr) {
+                    return false;
+                }
+                if (op.kind == WriteRequest::Kind::ConditionCheck && !op.hasCondExpr) {
+                    return false;
+                }
+
+                skipWs(p, end);
+                if (p >= end || *p != '}') {
+                    return false;  // more than one action key in transaction item
+                }
+                ++p;
+                ++out.opCount;
+                skipWs(p, end);
+                if (p < end && *p == ',') {
+                    ++p;
+                    skipWs(p, end);
+                    continue;
+                }
+                if (p >= end || *p != ']') {
+                    return false;
+                }
+                ++p;
+                break;
+            }
+            seen |= kItems;
+        } else if (field == "ReturnConsumedCapacity") {
+            if (seen & kCap) {
+                return false;
+            }
+            std::string_view v;
+            if (!consumeLiteral(p, end, "null") && (!readPlainString(p, end, v) || v != "NONE")) {
+                return false;
+            }
+            seen |= kCap;
+        } else if (field == "ReturnItemCollectionMetrics") {
+            if (seen & kMetrics) {
+                return false;
+            }
+            std::string_view v;
+            if (!consumeLiteral(p, end, "null") && (!readPlainString(p, end, v) || v != "NONE")) {
+                return false;
+            }
+            seen |= kMetrics;
+        } else {
+            return false;
+        }
+
+        skipWs(p, end);
+        if (p < end && *p == ',') {
+            ++p;
+            skipWs(p, end);
+            continue;
+        }
+        if (p >= end || *p != '}') {
+            return false;
+        }
+        ++p;
+        skipWs(p, end);
+        return p == end && (seen & kItems) && out.opCount > 0;
+    }
+}
+
 bool parseFastSimpleScanRequest(std::string_view body, std::string_view& tableName, uint64_t& limit,
                                 std::array<std::string_view, 8>& projNames, size_t& projCount) {
     const char* p = body.data();
@@ -3347,6 +3624,48 @@ seastar::future<Response> finishFastProjectedGetRemote(seastar::sharded<DocStore
     }
 }
 
+Response formatFastSimpleQueryResponse(const TableSchema& schema, const IndexDef* index, const ReadPage& page,
+                                       const std::string_view* projNames, size_t projCount) {
+    if (page.noSuchTable) {
+        tableNotFound();
+    }
+    Response r;
+    uint64_t count = 0;
+    r.body.reserve(projCount == 0 ? (page.itemArena.size() * 2 + 128) : (page.entries.size() * 96 + 128));
+    r.body.append("{\"Items\":[");
+    for (const auto& entry : page.entries) {
+        if (!entry.matched) {
+            continue;
+        }
+        if (count > 0) {
+            r.body.push_back(',');
+        }
+        appendFastProjectedOrWireItem(r.body, page.itemOf(entry), projNames, projCount);
+        ++count;
+    }
+    char numBuf[32];
+    auto appendU64 = [&](uint64_t v) {
+        auto [ptr, ec] = std::to_chars(numBuf, numBuf + sizeof(numBuf), v);
+        r.body.append(numBuf, static_cast<size_t>(ptr - numBuf));
+    };
+    r.body.append("],\"Count\":");
+    appendU64(count);
+    r.body.append(",\"ScannedCount\":");
+    appendU64(page.scannedCount);
+    if (page.more && !page.lastOrder.empty()) {
+        AttrValue last = AttrValue::ofMap();
+        const bool ok = index ? decodeIndexOrderKey(schema, *index, page.lastOrder, last)
+                              : decodeItemOrderKey(schema, page.lastOrder, last);
+        if (!ok) {
+            throw std::runtime_error("a key could not be decoded for LastEvaluatedKey");
+        }
+        r.body.append(",\"LastEvaluatedKey\":");
+        appendWireMap(r.body, last);
+    }
+    r.body.push_back('}');
+    return r;
+}
+
 seastar::future<Response> runFastSimpleQuery(seastar::sharded<DocStore>& stores, SchemaPtr schema, ReadPlan plan,
                                              std::vector<std::string> projOwned = {}) {
     try {
@@ -3468,6 +3787,163 @@ seastar::future<Response> finishFastGetRemote(seastar::sharded<DocStore>& stores
         co_return formatShutdownError();
     } catch (const std::exception& e) {
         co_return formatInternalError("GetItem", e);
+    }
+}
+
+seastar::future<Response> finishFastWriteLocal(seastar::future<WriteOutcome> fut, std::string_view operation) {
+    try {
+        const WriteOutcome outcome = co_await std::move(fut);
+        co_return writeResponse(outcome);
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError(operation, e);
+    }
+}
+
+seastar::future<Response> runFastPut(seastar::sharded<DocStore>& stores, SchemaPtr schema, ItemKey key, AttrValue item,
+                                     std::string storedItem, std::optional<Condition> condition,
+                                     ReturnValues returnValues, bool returnOldOnCondFail) {
+    try {
+        WriteRequest request;
+        request.kind = WriteRequest::Kind::Put;
+        request.schema = schema.get();
+        request.key = std::move(key);
+        request.item = &item;
+        request.storedItem = &storedItem;
+        request.condition = condition ? &*condition : nullptr;
+        request.returnValues = returnValues;
+        request.returnOldOnConditionFailure = returnOldOnCondFail;
+        const unsigned target = TableOps::shardOf(request.key);
+        const WriteOutcome outcome = (target == seastar::this_shard_id())
+                                         ? co_await stores.local().tables().write(request)
+                                         : co_await TableOps(stores).write(request);
+        co_return writeResponse(outcome);
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError("PutItem", e);
+    }
+}
+
+struct OwnedBatchWriteItem {
+    WriteRequest::Kind kind = WriteRequest::Kind::Put;
+    ItemKey key;
+    AttrValue item;
+    std::string storedItem;
+};
+
+seastar::future<Response> finishFastBatchWriteLocal(seastar::future<std::vector<WriteOutcome>> fut) {
+    try {
+        const std::vector<WriteOutcome> outcomes = co_await std::move(fut);
+        for (const auto& outcome : outcomes) {
+            if (outcome.status != WriteStatus::Ok) {
+                (void)writeResponse(outcome);
+            }
+        }
+        Response r;
+        r.body = "{\"UnprocessedItems\":{}}";
+        co_return r;
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError("BatchWriteItem", e);
+    }
+}
+
+seastar::future<Response> runFastBatchWrite(seastar::sharded<DocStore>& stores, SchemaPtr schema,
+                                            std::vector<OwnedBatchWriteItem> items, bool allLocal) {
+    try {
+        std::vector<WriteRequest> reqs(items.size());
+        std::vector<const WriteRequest*> reqPtrs;
+        reqPtrs.reserve(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            reqs[i].kind = items[i].kind;
+            reqs[i].schema = schema.get();
+            reqs[i].key = std::move(items[i].key);
+            if (items[i].kind == WriteRequest::Kind::Put) {
+                reqs[i].item = &items[i].item;
+                reqs[i].storedItem = &items[i].storedItem;
+            }
+            reqPtrs.push_back(&reqs[i]);
+        }
+        const std::vector<WriteOutcome> outcomes = allLocal ? co_await stores.local().tables().batchWrite(reqPtrs)
+                                                            : co_await TableOps(stores).batchWrite(reqPtrs);
+        for (const auto& outcome : outcomes) {
+            if (outcome.status != WriteStatus::Ok) {
+                (void)writeResponse(outcome);
+            }
+        }
+        Response r;
+        r.body = "{\"UnprocessedItems\":{}}";
+        co_return r;
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError("BatchWriteItem", e);
+    }
+}
+
+struct OwnedTransactItem {
+    WriteRequest::Kind kind = WriteRequest::Kind::Put;
+    SchemaPtr schema;
+    ItemKey key;
+    AttrValue item;          // Put: declared attrs; Update: key attrs
+    std::string storedItem;  // Put: direct stored text
+    std::optional<Update> update;
+    std::optional<Condition> condition;
+    bool returnOldOnCondFail = false;
+};
+
+seastar::future<Response> finishFastTransactLocal(
+    seastar::future<std::pair<bool, std::vector<WriteOutcome>>> fut) {
+    try {
+        const auto [committed, outcomes] = co_await std::move(fut);
+        co_return transactResponse(committed, outcomes);
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError("TransactWriteItems", e);
+    }
+}
+
+seastar::future<Response> runFastTransact(seastar::sharded<DocStore>& stores, std::vector<OwnedTransactItem> items) {
+    try {
+        std::vector<WriteRequest> actions(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto& wr = actions[i];
+            wr.kind = items[i].kind;
+            wr.schema = items[i].schema.get();
+            wr.key = std::move(items[i].key);
+            if (items[i].kind == WriteRequest::Kind::Put) {
+                wr.item = &items[i].item;
+                wr.storedItem = &items[i].storedItem;
+            } else {
+                wr.keyAttributes = &items[i].item;
+            }
+            wr.update = items[i].update ? &*items[i].update : nullptr;
+            wr.condition = items[i].condition ? &*items[i].condition : nullptr;
+            wr.returnOldOnConditionFailure = items[i].returnOldOnCondFail;
+        }
+        TableOps ops(stores);
+        const TransactResult result = co_await ops.transact(actions);
+        co_return transactResponse(result.committed, result.outcomes);
+    } catch (ApiFailure& failure) {
+        co_return std::move(failure.response);
+    } catch (const seastar::gate_closed_exception&) {
+        co_return formatShutdownError();
+    } catch (const std::exception& e) {
+        co_return formatInternalError("TransactWriteItems", e);
     }
 }
 
@@ -3651,10 +4127,31 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                     if (tryBuildPartitionKey(*schema, hashAttr, partKey)) {
                         ReadPlan plan;
                         plan.shard = TableOps::shardOf(partKey);
+                        plan.request.schema = schema.get();
                         plan.request.reverse = reverse;
                         plan.request.limit = limit;
+                        plan.request.wantItems = true;
                         plan.request.end = prefixEnd(partKey.partition);
                         plan.request.start = std::move(partKey.partition);
+                        if (*plan.shard == seastar::this_shard_id()) {
+                            try {
+                                ReadPage page;
+                                if (store_->local().tables().tryReadSync(plan.request, true, page)) {
+                                    auto resp = formatFastSimpleQueryResponse(*schema, nullptr, page, nullptr, 0);
+                                    if (seastar::need_preempt()) [[unlikely]] {
+                                        return seastar::maybe_yield().then(
+                                            [r = std::move(resp)]() mutable { return std::move(r); });
+                                    }
+                                    return seastar::make_ready_future<Response>(std::move(resp));
+                                }
+                            } catch (ApiFailure& failure) {
+                                return seastar::make_ready_future<Response>(std::move(failure.response));
+                            } catch (const seastar::gate_closed_exception&) {
+                                return seastar::make_ready_future<Response>(formatShutdownError());
+                            } catch (const std::exception& e) {
+                                return seastar::make_ready_future<Response>(formatInternalError("Query", e));
+                            }
+                        }
                         return runFastSimpleQuery(*store_, std::move(schema), std::move(plan));
                     }
                 } else if (const IndexDef* idx = schema->findIndex(indexName); idx && idx->ready) {
@@ -3685,6 +4182,25 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                 plan.request.end = prefixEnd(plan.request.start);
                 if (timestar::shardCount() <= 1) {
                     plan.shard = 0;
+                    plan.request.schema = schema.get();
+                    plan.request.wantItems = true;
+                    try {
+                        ReadPage page;
+                        if (store_->local().tables().tryReadSync(plan.request, true, page)) {
+                            auto resp = formatFastSimpleQueryResponse(*schema, nullptr, page, projNames.data(), projCount);
+                            if (seastar::need_preempt()) [[unlikely]] {
+                                return seastar::maybe_yield().then(
+                                    [r = std::move(resp)]() mutable { return std::move(r); });
+                            }
+                            return seastar::make_ready_future<Response>(std::move(resp));
+                        }
+                    } catch (ApiFailure& failure) {
+                        return seastar::make_ready_future<Response>(std::move(failure.response));
+                    } catch (const seastar::gate_closed_exception&) {
+                        return seastar::make_ready_future<Response>(formatShutdownError());
+                    } catch (const std::exception& e) {
+                        return seastar::make_ready_future<Response>(formatInternalError("Scan", e));
+                    }
                 }
                 std::vector<std::string> projOwned;
                 projOwned.reserve(projCount);
@@ -3694,12 +4210,404 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                 return runFastSimpleQuery(*store_, std::move(schema), std::move(plan), std::move(projOwned));
             }
         }
+    } else if (operation == "PutItem") {
+        static thread_local LiftedItems liftedScratch;
+        static thread_local std::vector<LiftedItem> liftedPool;
+        struct LiftedGuard {
+            LiftedItems& lifted;
+            std::vector<LiftedItem>& pool;
+            ~LiftedGuard() { recycleLiftedItems(lifted, pool); }
+        } guard{liftedScratch, liftedPool};
+
+        if (liftItems(body, ItemPlacement::PutItem, liftedScratch, liftedPool)) {
+            FastPutRest putRest;
+            if (parseFastPutRest(liftedScratch.rest, putRest) && putRest.itemPos < liftedScratch.items.size()) {
+                if (SchemaPtr schema = store_->local().tables().find(ns, putRest.tableName)) {
+                    std::optional<Condition> condition;
+                    bool condOk = true;
+                    if (putRest.hasCondExpr) {
+                        auto parsed = Condition::parse(putRest.condExpr, putRest.placeholders);
+                        if (!parsed) {
+                            condOk = false;
+                        } else {
+                            condition = std::move(*parsed);
+                        }
+                    } else if (putRest.placeholders.namesSupplied || putRest.placeholders.valuesSupplied) {
+                        condOk = false;
+                    }
+                    if (condOk && putRest.placeholders.unusedError().has_value()) {
+                        condOk = false;
+                    }
+                    if (condOk) {
+                        try {
+                            static thread_local AttrValue putAttrScratch = AttrValue::ofMap();
+                            static thread_local WriteRequest putReqScratch;
+                            LiftedItem& direct = liftedScratch.items[putRest.itemPos];
+                            fillDeclaredAttributes(*schema, direct, putAttrScratch);
+                            if (tryBuildItemKeyFromMap(*schema, putAttrScratch, putReqScratch.key) &&
+                                !validateIndexKeys(*schema, putAttrScratch)) {
+                                putReqScratch.kind = WriteRequest::Kind::Put;
+                                putReqScratch.schema = schema.get();
+                                putReqScratch.keyAttributes = nullptr;
+                                putReqScratch.rawKeyAttrs = nullptr;
+                                putReqScratch.rawKeyCount = 0;
+                                putReqScratch.item = &putAttrScratch;
+                                putReqScratch.storedItem = &direct.stored;
+                                putReqScratch.update = nullptr;
+                                putReqScratch.condition = condition ? &*condition : nullptr;
+                                putReqScratch.returnValues = putRest.returnValues;
+                                putReqScratch.returnOldOnConditionFailure = putRest.returnOldOnCondFail;
+
+                                const unsigned target = TableOps::shardOf(putReqScratch.key);
+                                if (target == seastar::this_shard_id()) {
+                                    if (auto fut = store_->local().tables().tryWriteFast(putReqScratch)) {
+                                        if (fut->available()) {
+                                            try {
+                                                auto resp = writeResponse(fut->get());
+                                                if (seastar::need_preempt()) [[unlikely]] {
+                                                    return seastar::maybe_yield().then(
+                                                        [r = std::move(resp)]() mutable { return std::move(r); });
+                                                }
+                                                return seastar::make_ready_future<Response>(std::move(resp));
+                                            } catch (ApiFailure& failure) {
+                                                return seastar::make_ready_future<Response>(std::move(failure.response));
+                                            } catch (const seastar::gate_closed_exception&) {
+                                                return seastar::make_ready_future<Response>(formatShutdownError());
+                                            } catch (const std::exception& e) {
+                                                return seastar::make_ready_future<Response>(
+                                                    formatInternalError("PutItem", e));
+                                            }
+                                        }
+                                        return finishFastWriteLocal(std::move(*fut), "PutItem");
+                                    }
+                                }
+                                ItemKey keyCopy = putReqScratch.key;
+                                AttrValue itemCopy = std::move(putAttrScratch);
+                                putAttrScratch = AttrValue::ofMap();
+                                return runFastPut(*store_, std::move(schema), std::move(keyCopy), std::move(itemCopy),
+                                                  std::move(direct.stored), std::move(condition), putRest.returnValues,
+                                                  putRest.returnOldOnCondFail);
+                            }
+                        } catch (const DirectRouteUnsure&) {
+                            // Fall through to general route.
+                        }
+                    }
+                }
+            }
+        }
+    } else if (operation == "BatchWriteItem") {
+        static thread_local LiftedItems liftedScratch;
+        static thread_local std::vector<LiftedItem> liftedPool;
+        struct LiftedGuard {
+            LiftedItems& lifted;
+            std::vector<LiftedItem>& pool;
+            ~LiftedGuard() { recycleLiftedItems(lifted, pool); }
+        } guard{liftedScratch, liftedPool};
+
+        const bool hasPut = body.find("\"PutRequest\"") != std::string_view::npos;
+        const bool liftedOk = hasPut && liftItems(body, ItemPlacement::BatchWriteItem, liftedScratch, liftedPool);
+        const std::string_view rest = liftedOk ? std::string_view(liftedScratch.rest) : body;
+        FastBatchWriteRest bw;
+        if ((!hasPut || liftedOk) && parseFastBatchWriteRest(rest, bw)) {
+            if (SchemaPtr schema = store_->local().tables().find(ns, bw.tableName)) {
+                try {
+                    static thread_local std::array<AttrValue, 25> bwAttrScratch;
+                    static thread_local std::array<WriteRequest, 25> bwReqScratch;
+                    static thread_local std::vector<const WriteRequest*> bwReqPtrsScratch;
+                    static thread_local tsl::robin_set<std::string_view> seenBatchWriteKeys;
+                    bwReqPtrsScratch.clear();
+                    bwReqPtrsScratch.reserve(bw.opCount);
+                    seenBatchWriteKeys.clear();
+                    seenBatchWriteKeys.reserve(bw.opCount);
+                    const unsigned localShard = seastar::this_shard_id();
+                    bool ok = true;
+                    bool allLocal = true;
+                    for (size_t i = 0; i < bw.opCount; ++i) {
+                        const auto& op = bw.ops[i];
+                        WriteRequest& wr = bwReqScratch[i];
+                        wr.schema = schema.get();
+                        wr.keyAttributes = nullptr;
+                        wr.rawKeyAttrs = nullptr;
+                        wr.rawKeyCount = 0;
+                        wr.update = nullptr;
+                        wr.condition = nullptr;
+                        wr.returnValues = ReturnValues::None;
+                        wr.returnOldOnConditionFailure = false;
+                        if (!op.isDelete) {
+                            if (!liftedOk || op.itemPos >= liftedScratch.items.size()) {
+                                ok = false;
+                                break;
+                            }
+                            LiftedItem& direct = liftedScratch.items[op.itemPos];
+                            fillDeclaredAttributes(*schema, direct, bwAttrScratch[i]);
+                            if (!tryBuildItemKeyFromMap(*schema, bwAttrScratch[i], wr.key) ||
+                                validateIndexKeys(*schema, bwAttrScratch[i])) {
+                                ok = false;
+                                break;
+                            }
+                            wr.kind = WriteRequest::Kind::Put;
+                            wr.item = &bwAttrScratch[i];
+                            wr.storedItem = &direct.stored;
+                        } else {
+                            if (!tryBuildItemKey(*schema, op.delKeyAttrs.data(), op.delKeyCount, true, wr.key)) {
+                                ok = false;
+                                break;
+                            }
+                            wr.kind = WriteRequest::Kind::Delete;
+                            wr.item = nullptr;
+                            wr.storedItem = nullptr;
+                        }
+                        if (!seenBatchWriteKeys.insert(wr.key.key).second) {
+                            ok = false;
+                            break;
+                        }
+                        if (TableOps::shardOf(wr.key) != localShard) {
+                            allLocal = false;
+                        }
+                        bwReqPtrsScratch.push_back(&wr);
+                    }
+                    if (ok) {
+                        if (allLocal) {
+                            if (auto fut = store_->local().tables().tryBatchWriteFast(bwReqPtrsScratch)) {
+                                if (fut->available()) {
+                                    try {
+                                        const auto outcomes = fut->get();
+                                        for (const auto& outcome : outcomes) {
+                                            if (outcome.status != WriteStatus::Ok) {
+                                                (void)writeResponse(outcome);
+                                            }
+                                        }
+                                        Response r;
+                                        r.body = "{\"UnprocessedItems\":{}}";
+                                        if (seastar::need_preempt()) [[unlikely]] {
+                                            return seastar::maybe_yield().then(
+                                                [resp = std::move(r)]() mutable { return std::move(resp); });
+                                        }
+                                        return seastar::make_ready_future<Response>(std::move(r));
+                                    } catch (ApiFailure& failure) {
+                                        return seastar::make_ready_future<Response>(std::move(failure.response));
+                                    } catch (const seastar::gate_closed_exception&) {
+                                        return seastar::make_ready_future<Response>(formatShutdownError());
+                                    } catch (const std::exception& e) {
+                                        return seastar::make_ready_future<Response>(
+                                            formatInternalError("BatchWriteItem", e));
+                                    }
+                                }
+                                return finishFastBatchWriteLocal(std::move(*fut));
+                            }
+                        }
+                        std::vector<OwnedBatchWriteItem> owned;
+                        owned.reserve(bw.opCount);
+                        for (size_t i = 0; i < bw.opCount; ++i) {
+                            OwnedBatchWriteItem item;
+                            item.kind = bwReqScratch[i].kind;
+                            item.key = bwReqScratch[i].key;
+                            if (!bw.ops[i].isDelete) {
+                                item.item = std::move(bwAttrScratch[i]);
+                                bwAttrScratch[i] = AttrValue::ofMap();
+                                item.storedItem = std::move(liftedScratch.items[bw.ops[i].itemPos].stored);
+                            }
+                            owned.push_back(std::move(item));
+                        }
+                        return runFastBatchWrite(*store_, std::move(schema), std::move(owned), allLocal);
+                    }
+                } catch (const DirectRouteUnsure&) {
+                    // Fall through to general route.
+                }
+            }
+        }
+    } else if (operation == "TransactWriteItems") {
+        static thread_local LiftedItems liftedScratch;
+        static thread_local std::vector<LiftedItem> liftedPool;
+        struct LiftedGuard {
+            LiftedItems& lifted;
+            std::vector<LiftedItem>& pool;
+            ~LiftedGuard() { recycleLiftedItems(lifted, pool); }
+        } guard{liftedScratch, liftedPool};
+
+        const bool maybePut = body.find("\"Put\"") != std::string_view::npos;
+        const bool liftedOk = maybePut && liftItems(body, ItemPlacement::TransactWriteItems, liftedScratch, liftedPool);
+        const std::string_view rest = liftedOk ? std::string_view(liftedScratch.rest) : body;
+        FastTransactWriteRest tx;
+        if (parseFastTransactWriteRest(rest, liftedOk, tx)) {
+            try {
+                static thread_local std::array<AttrValue, FastTransactWriteRest::kMaxFastOps> txAttrScratch;
+                static thread_local std::array<WriteRequest, FastTransactWriteRest::kMaxFastOps> txReqScratch;
+                static thread_local std::vector<const WriteRequest*> txReqPtrsScratch;
+                static thread_local std::vector<std::string_view> txPartsScratch;
+                static thread_local tsl::robin_set<std::string_view> seenTxKeys;
+                std::array<SchemaPtr, FastTransactWriteRest::kMaxFastOps> txSchemas;
+                std::array<std::optional<Update>, FastTransactWriteRest::kMaxFastOps> txUpdates;
+                std::array<std::optional<Condition>, FastTransactWriteRest::kMaxFastOps> txConds;
+                txReqPtrsScratch.clear();
+                txReqPtrsScratch.reserve(tx.opCount);
+                seenTxKeys.clear();
+                seenTxKeys.reserve(tx.opCount);
+                const unsigned localShard = seastar::this_shard_id();
+                bool ok = true;
+                bool allLocal = true;
+                for (size_t i = 0; i < tx.opCount; ++i) {
+                    auto& op = tx.ops[i];
+                    SchemaPtr schema = store_->local().tables().find(ns, op.tableName);
+                    if (!schema) {
+                        ok = false;
+                        break;
+                    }
+                    WriteRequest& wr = txReqScratch[i];
+                    wr.kind = op.kind;
+                    wr.schema = schema.get();
+                    wr.keyAttributes = nullptr;
+                    wr.rawKeyAttrs = nullptr;
+                    wr.rawKeyCount = 0;
+                    wr.item = nullptr;
+                    wr.storedItem = nullptr;
+                    wr.update = nullptr;
+                    wr.condition = nullptr;
+                    wr.returnValues = ReturnValues::None;
+                    wr.returnOldOnConditionFailure = op.returnOldOnCondFail;
+
+                    if (op.kind == WriteRequest::Kind::Put) {
+                        if (!liftedOk || op.itemPos >= liftedScratch.items.size()) {
+                            ok = false;
+                            break;
+                        }
+                        LiftedItem& direct = liftedScratch.items[op.itemPos];
+                        fillDeclaredAttributes(*schema, direct, txAttrScratch[i]);
+                        if (!tryBuildItemKeyFromMap(*schema, txAttrScratch[i], wr.key) ||
+                            validateIndexKeys(*schema, txAttrScratch[i])) {
+                            ok = false;
+                            break;
+                        }
+                        wr.item = &txAttrScratch[i];
+                        wr.storedItem = &direct.stored;
+                    } else {
+                        if (!tryBuildItemKey(*schema, op.keyAttrs.data(), op.keyCount, true, wr.key)) {
+                            ok = false;
+                            break;
+                        }
+                        if (op.kind == WriteRequest::Kind::Update) {
+                            wr.rawKeyAttrs = op.keyAttrs.data();
+                            wr.rawKeyCount = static_cast<uint8_t>(op.keyCount);
+                        }
+                    }
+
+                    bool anyExpr = false;
+                    if (op.hasCondExpr) {
+                        auto parsed = Condition::parse(op.condExpr, op.placeholders);
+                        if (!parsed) {
+                            ok = false;
+                            break;
+                        }
+                        txConds[i] = std::move(*parsed);
+                        wr.condition = &*txConds[i];
+                        anyExpr = true;
+                    }
+                    if (op.kind == WriteRequest::Kind::Update) {
+                        auto parsed = Update::parse(op.updateExpr, op.placeholders);
+                        if (!parsed) {
+                            ok = false;
+                            break;
+                        }
+                        txUpdates[i] = std::move(*parsed);
+                        wr.update = &*txUpdates[i];
+                        anyExpr = true;
+                        for (const auto& action : txUpdates[i]->actions()) {
+                            const std::string& root = action.path.front().name;
+                            if (root == schema->hash.name || (schema->hasRange && root == schema->range.name)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            break;
+                        }
+                    }
+                    if ((!anyExpr && (op.placeholders.namesSupplied || op.placeholders.valuesSupplied)) ||
+                        op.placeholders.unusedError().has_value()) {
+                        ok = false;
+                        break;
+                    }
+                    if (!seenTxKeys.insert(wr.key.key).second) {
+                        ok = false;
+                        break;
+                    }
+                    if (TableOps::shardOf(wr.key) != localShard) {
+                        allLocal = false;
+                    }
+                    txSchemas[i] = std::move(schema);
+                    txReqPtrsScratch.push_back(&wr);
+                }
+                if (ok) {
+                    if (allLocal && !hasTxnStepHook()) {
+                        txPartsScratch.clear();
+                        txPartsScratch.reserve(tx.opCount);
+                        for (size_t i = 0; i < tx.opCount; ++i) {
+                            txPartsScratch.push_back(txReqScratch[i].key.partition);
+                        }
+                        std::sort(txPartsScratch.begin(), txPartsScratch.end());
+                        txPartsScratch.erase(std::unique(txPartsScratch.begin(), txPartsScratch.end()),
+                                             txPartsScratch.end());
+                        if (auto fut =
+                                store_->local().tables().tryTransactSingleShardFast(txPartsScratch, txReqPtrsScratch)) {
+                            if (fut->available()) {
+                                try {
+                                    const auto [committed, outcomes] = fut->get();
+                                    auto resp = transactResponse(committed, outcomes);
+                                    if (seastar::need_preempt()) [[unlikely]] {
+                                        return seastar::maybe_yield().then(
+                                            [r = std::move(resp)]() mutable { return std::move(r); });
+                                    }
+                                    return seastar::make_ready_future<Response>(std::move(resp));
+                                } catch (ApiFailure& failure) {
+                                    return seastar::make_ready_future<Response>(std::move(failure.response));
+                                } catch (const seastar::gate_closed_exception&) {
+                                    return seastar::make_ready_future<Response>(formatShutdownError());
+                                } catch (const std::exception& e) {
+                                    return seastar::make_ready_future<Response>(
+                                        formatInternalError("TransactWriteItems", e));
+                                }
+                            }
+                            return finishFastTransactLocal(std::move(*fut));
+                        }
+                    }
+                    std::vector<OwnedTransactItem> owned;
+                    owned.reserve(tx.opCount);
+                    for (size_t i = 0; i < tx.opCount; ++i) {
+                        OwnedTransactItem item;
+                        item.kind = tx.ops[i].kind;
+                        item.schema = std::move(txSchemas[i]);
+                        item.key = txReqScratch[i].key;
+                        if (tx.ops[i].kind == WriteRequest::Kind::Put) {
+                            item.item = std::move(txAttrScratch[i]);
+                            txAttrScratch[i] = AttrValue::ofMap();
+                            item.storedItem = std::move(liftedScratch.items[tx.ops[i].itemPos].stored);
+                        } else if (tx.ops[i].kind == WriteRequest::Kind::Update) {
+                            item.item = AttrValue::ofMap();
+                            item.item.map.reserve(tx.ops[i].keyCount);
+                            for (size_t k = 0; k < tx.ops[i].keyCount; ++k) {
+                                const auto& ka = tx.ops[i].keyAttrs[k];
+                                AttrValue v = ka.type == AttrType::Number ? AttrValue::ofNumber(ka.number)
+                                                                          : AttrValue::ofString(std::string(ka.text));
+                                item.item.map.emplace_back(std::string(ka.name), std::move(v));
+                            }
+                        }
+                        item.update = std::move(txUpdates[i]);
+                        item.condition = std::move(txConds[i]);
+                        item.returnOldOnCondFail = tx.ops[i].returnOldOnCondFail;
+                        owned.push_back(std::move(item));
+                    }
+                    return runFastTransact(*store_, std::move(owned));
+                }
+            } catch (const DirectRouteUnsure&) {
+                // Fall through to general route.
+            }
+        }
     } else if (operation == "UpdateItem") {
         FastUpdateRequest req;
         if (parseFastUpdateRequest(body, req)) {
             if (SchemaPtr schema = store_->local().tables().find(ns, req.tableName)) {
-                ItemKey key;
-                if (tryBuildItemKey(*schema, req.keyAttrs.data(), req.keyCount, true, key)) {
+                static thread_local WriteRequest updReqScratch;
+                if (tryBuildItemKey(*schema, req.keyAttrs.data(), req.keyCount, true, updReqScratch.key)) {
                     bool anyExpr = false;
                     std::optional<Condition> condition;
                     if (req.hasCondExpr) {
@@ -3731,6 +4639,40 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                     if (req.placeholders.unusedError().has_value()) {
                         return std::nullopt;
                     }
+                    const unsigned target = TableOps::shardOf(updReqScratch.key);
+                    if (target == seastar::this_shard_id()) {
+                        updReqScratch.kind = WriteRequest::Kind::Update;
+                        updReqScratch.schema = schema.get();
+                        updReqScratch.keyAttributes = nullptr;
+                        updReqScratch.rawKeyAttrs = req.keyAttrs.data();
+                        updReqScratch.rawKeyCount = static_cast<uint8_t>(req.keyCount);
+                        updReqScratch.item = nullptr;
+                        updReqScratch.storedItem = nullptr;
+                        updReqScratch.update = &update;
+                        updReqScratch.condition = condition ? &*condition : nullptr;
+                        updReqScratch.returnValues = req.returnValues;
+                        updReqScratch.returnOldOnConditionFailure = req.returnOldOnCondFail;
+                        if (auto fut = store_->local().tables().tryWriteFast(updReqScratch)) {
+                            if (fut->available()) {
+                                try {
+                                    auto resp = writeResponse(fut->get());
+                                    if (seastar::need_preempt()) [[unlikely]] {
+                                        return seastar::maybe_yield().then(
+                                            [r = std::move(resp)]() mutable { return std::move(r); });
+                                    }
+                                    return seastar::make_ready_future<Response>(std::move(resp));
+                                } catch (ApiFailure& failure) {
+                                    return seastar::make_ready_future<Response>(std::move(failure.response));
+                                } catch (const seastar::gate_closed_exception&) {
+                                    return seastar::make_ready_future<Response>(formatShutdownError());
+                                } catch (const std::exception& e) {
+                                    return seastar::make_ready_future<Response>(formatInternalError("UpdateItem", e));
+                                }
+                            }
+                            return finishFastWriteLocal(std::move(*fut), "UpdateItem");
+                        }
+                    }
+                    ItemKey keyCopy = updReqScratch.key;
                     AttrValue keyMap = AttrValue::ofMap();
                     keyMap.map.reserve(req.keyCount);
                     for (size_t i = 0; i < req.keyCount; ++i) {
@@ -3739,7 +4681,7 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                                           : AttrValue::ofString(std::string(req.keyAttrs[i].text));
                         keyMap.map.emplace_back(std::string(req.keyAttrs[i].name), std::move(v));
                     }
-                    return runFastUpdate(*store_, std::move(schema), std::move(key), std::move(keyMap),
+                    return runFastUpdate(*store_, std::move(schema), std::move(keyCopy), std::move(keyMap),
                                          std::move(update), std::move(condition), req.returnValues,
                                          req.returnOldOnCondFail);
                 }
@@ -3754,9 +4696,43 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
         size_t projCount = 0;
         if (parseFastKeyRequest(body, true, false, tableName, keyAttrs, keyCount, rv, projNames, projCount)) {
             if (SchemaPtr schema = store_->local().tables().find(ns, tableName)) {
-                ItemKey key;
-                if (tryBuildItemKey(*schema, keyAttrs.data(), keyCount, true, key)) {
-                    return runFastPlainDelete(*store_, std::move(schema), std::move(key), rv);
+                static thread_local WriteRequest delReqScratch;
+                if (tryBuildItemKey(*schema, keyAttrs.data(), keyCount, true, delReqScratch.key)) {
+                    const unsigned target = TableOps::shardOf(delReqScratch.key);
+                    if (target == seastar::this_shard_id()) {
+                        delReqScratch.kind = WriteRequest::Kind::Delete;
+                        delReqScratch.schema = schema.get();
+                        delReqScratch.keyAttributes = nullptr;
+                        delReqScratch.rawKeyAttrs = nullptr;
+                        delReqScratch.rawKeyCount = 0;
+                        delReqScratch.item = nullptr;
+                        delReqScratch.storedItem = nullptr;
+                        delReqScratch.update = nullptr;
+                        delReqScratch.condition = nullptr;
+                        delReqScratch.returnValues = rv;
+                        delReqScratch.returnOldOnConditionFailure = false;
+                        if (auto fut = store_->local().tables().tryWriteFast(delReqScratch)) {
+                            if (fut->available()) {
+                                try {
+                                    auto resp = writeResponse(fut->get());
+                                    if (seastar::need_preempt()) [[unlikely]] {
+                                        return seastar::maybe_yield().then(
+                                            [r = std::move(resp)]() mutable { return std::move(r); });
+                                    }
+                                    return seastar::make_ready_future<Response>(std::move(resp));
+                                } catch (ApiFailure& failure) {
+                                    return seastar::make_ready_future<Response>(std::move(failure.response));
+                                } catch (const seastar::gate_closed_exception&) {
+                                    return seastar::make_ready_future<Response>(formatShutdownError());
+                                } catch (const std::exception& e) {
+                                    return seastar::make_ready_future<Response>(formatInternalError("DeleteItem", e));
+                                }
+                            }
+                            return finishFastWriteLocal(std::move(*fut), "DeleteItem");
+                        }
+                    }
+                    ItemKey keyCopy = delReqScratch.key;
+                    return runFastPlainDelete(*store_, std::move(schema), std::move(keyCopy), rv);
                 }
             }
         }
@@ -3808,126 +4784,6 @@ seastar::future<HttpDynamoDbHandler::Response> HttpDynamoDbHandler::executeViewS
         }
         LiftedItems lifted;
         if (directRoutes_ && placement && liftItems(body, *placement, lifted)) {
-            // Fast path for plain or conditional PutItem: skips Glaze DOM
-            // parsing of lifted.rest and heap-allocating WriteState.
-            if (*placement == ItemPlacement::PutItem) {
-                FastPutRest putRest;
-                if (parseFastPutRest(lifted.rest, putRest) && putRest.itemPos < lifted.items.size()) {
-                    if (SchemaPtr schema = store_->local().tables().find(ns, putRest.tableName)) {
-                        std::optional<Condition> condition;
-                        bool condOk = true;
-                        if (putRest.hasCondExpr) {
-                            auto parsed = Condition::parse(putRest.condExpr, putRest.placeholders);
-                            if (!parsed) {
-                                condOk = false;
-                            } else {
-                                condition = std::move(*parsed);
-                            }
-                        } else if (putRest.placeholders.namesSupplied || putRest.placeholders.valuesSupplied) {
-                            condOk = false;
-                        }
-                        if (condOk && putRest.placeholders.unusedError().has_value()) {
-                            condOk = false;
-                        }
-                        if (condOk) {
-                            try {
-                                LiftedItem& direct = lifted.items[putRest.itemPos];
-                                AttrValue item = declaredAttributes(*schema, direct);
-                                auto key = itemKeyFrom(*schema, item, false);
-                                if (key && !validateIndexKeys(*schema, item)) {
-                                    WriteRequest request;
-                                    request.kind = WriteRequest::Kind::Put;
-                                    request.schema = schema.get();
-                                    request.key = std::move(*key);
-                                    request.item = &item;
-                                    request.storedItem = &direct.stored;
-                                    request.condition = condition ? &*condition : nullptr;
-                                    request.returnValues = putRest.returnValues;
-                                    request.returnOldOnConditionFailure = putRest.returnOldOnCondFail;
-                                    const unsigned target = TableOps::shardOf(request.key);
-                                    const WriteOutcome outcome =
-                                        (target == seastar::this_shard_id())
-                                            ? co_await store_->local().tables().write(request)
-                                            : co_await TableOps(*store_).write(request);
-                                    co_return writeResponse(outcome);
-                                }
-                            } catch (const DirectRouteUnsure&) {
-                                // Fall through to the general route below.
-                            }
-                        }
-                    }
-                }
-            } else if (*placement == ItemPlacement::BatchWriteItem) {
-                FastBatchWriteRest bw;
-                if (parseFastBatchWriteRest(lifted.rest, bw)) {
-                    if (SchemaPtr schema = store_->local().tables().find(ns, bw.tableName)) {
-                        try {
-                            std::array<AttrValue, 25> attrItems;
-                            std::array<WriteRequest, 25> reqs;
-                            std::vector<const WriteRequest*> reqPtrs;
-                            reqPtrs.reserve(bw.opCount);
-                            static thread_local tsl::robin_set<std::string_view> seenBatchWriteKeys;
-                            seenBatchWriteKeys.clear();
-                            seenBatchWriteKeys.reserve(bw.opCount);
-                            const unsigned localShard = seastar::this_shard_id();
-                            bool ok = true;
-                            bool allLocal = true;
-                            for (size_t i = 0; i < bw.opCount; ++i) {
-                                const auto& op = bw.ops[i];
-                                WriteRequest& wr = reqs[i];
-                                wr.schema = schema.get();
-                                if (!op.isDelete) {
-                                    if (op.itemPos >= lifted.items.size()) {
-                                        ok = false;
-                                        break;
-                                    }
-                                    LiftedItem& direct = lifted.items[op.itemPos];
-                                    attrItems[i] = declaredAttributes(*schema, direct);
-                                    auto key = itemKeyFrom(*schema, attrItems[i], false);
-                                    if (!key || validateIndexKeys(*schema, attrItems[i])) {
-                                        ok = false;
-                                        break;
-                                    }
-                                    wr.kind = WriteRequest::Kind::Put;
-                                    wr.key = std::move(*key);
-                                    wr.item = &attrItems[i];
-                                    wr.storedItem = &direct.stored;
-                                } else {
-                                    if (!tryBuildItemKey(*schema, op.delKeyAttrs.data(), op.delKeyCount, true,
-                                                         wr.key)) {
-                                        ok = false;
-                                        break;
-                                    }
-                                    wr.kind = WriteRequest::Kind::Delete;
-                                }
-                                if (!seenBatchWriteKeys.insert(wr.key.key).second) {
-                                    ok = false;  // duplicate -> general route for exact ValidationException
-                                    break;
-                                }
-                                if (TableOps::shardOf(wr.key) != localShard) {
-                                    allLocal = false;
-                                }
-                                reqPtrs.push_back(&wr);
-                            }
-                            if (ok) {
-                                const std::vector<WriteOutcome> outcomes =
-                                    allLocal ? co_await store_->local().tables().batchWrite(reqPtrs)
-                                             : co_await TableOps(*store_).batchWrite(reqPtrs);
-                                for (const auto& outcome : outcomes) {
-                                    if (outcome.status != WriteStatus::Ok) {
-                                        (void)writeResponse(outcome);
-                                    }
-                                }
-                                Response r;
-                                r.body = "{\"UnprocessedItems\":{}}";
-                                co_return r;
-                            }
-                        } catch (const DirectRouteUnsure&) {
-                            // Fall through to the general route below.
-                        }
-                    }
-                }
-            }
             // The items are most of a put: only the rest of the request is parsed.
             if (!parseJson(lifted.rest, doc) && doc.is_object()) {
                 try {

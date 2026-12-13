@@ -425,16 +425,41 @@ seastar::future<> DocStore::backfillIndex(seastar::lw_shared_ptr<CollectionState
                 start.append(def->backfillCursor);
                 start.push_back('\0');
             }
-            std::vector<std::pair<std::string, std::string>> chunk;
-            size_t bytes = 0;
+            index::IndexWriteBatch batch;
             const size_t maxDocs = std::max<uint32_t>(1, cfg.index_backfill_chunk_docs);
+            batch.reserve(std::min<size_t>(maxDocs, 1024) + 1);
+            size_t docsSeen = 0;
+            size_t bytes = 0;
+            uint64_t added = 0;
+            std::string lastId;
+            const auto quotedSegments = def->quotedSegments;
+            const auto segments = def->segments;
             co_await lsm_.scanRange(start, end, [&](std::string_view key, std::string_view value) {
                 auto view = decodeValue(value);
                 if (view && view->format == ValueFormat::JsonDoc) {
-                    chunk.emplace_back(std::string(key.substr(tp.size())), std::string(view->payload));
+                    const std::string_view id = key.substr(tp.size());
+                    ++docsSeen;
                     bytes += view->payload.size();
+                    lastId.assign(id);
+                    if (auto decided = encodeIndexValueAt(view->payload, quotedSegments)) {
+                        if (*decided) {
+                            batch.put(entryKey(ip, **decided, id), std::string());
+                            ++added;
+                        }
+                    } else {
+                        Json dom;
+                        if (!parseJson(view->payload, dom)) {
+                            Json scratch;
+                            if (const Json* v = getPath(dom, segments, scratch)) {
+                                if (auto enc = encodeIndexValue(*v)) {
+                                    batch.put(entryKey(ip, *enc, id), std::string());
+                                    ++added;
+                                }
+                            }
+                        }
+                    }
                 }
-                return chunk.size() < maxDocs && bytes < kChunkBytes;
+                return docsSeen < maxDocs && bytes < kChunkBytes;
             });
 
             // The scan suspended: re-resolve the definition before touching it.
@@ -442,8 +467,7 @@ seastar::future<> DocStore::backfillIndex(seastar::lw_shared_ptr<CollectionState
             if (!def || def->state != IndexState::Building) {
                 co_return;
             }
-            index::IndexWriteBatch batch;
-            if (chunk.empty()) {
+            if (docsSeen == 0) {
                 def->state = IndexState::Ready;
                 def->backfillCursor.clear();
                 def->lastUsedMs = nowMs();
@@ -456,17 +480,7 @@ seastar::future<> DocStore::backfillIndex(seastar::lw_shared_ptr<CollectionState
                                   state->collection, def->entries, seastar::this_shard_id());
                 co_return;
             }
-            uint64_t added = 0;
-            batch.reserve(chunk.size() + 1);
-            for (const auto& [id, json] : chunk) {
-                Json dom;
-                bool domParsed = false;
-                if (auto value = entryValue(*def, std::string_view(json), dom, domParsed)) {
-                    batch.put(entryKey(ip, *value, id), std::string());
-                    ++added;
-                }
-            }
-            def->backfillCursor = chunk.back().first;
+            def->backfillCursor = std::move(lastId);
             def->entries += added;
             putCatalogue(batch, *state);
             co_await lsm_.writeBatch(std::move(batch));
@@ -667,9 +681,12 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
         scanStart.push_back('\0');
     }
     const std::string scanEnd = range.end.empty() ? prefixEnd(ip) : ip + range.end;
-    std::vector<std::string> ids;
+    std::string idArena;
+    std::vector<std::pair<uint32_t, uint32_t>> idSpans;
+    idArena.reserve(1024);
+    idSpans.reserve(64);
     bool tooMany = false;
-    co_await lsm_.scanRange(scanStart, scanEnd, [&](std::string_view key, std::string_view) {
+    auto collectId = [&](std::string_view key, std::string_view) -> bool {
         auto parts = splitIndexEntry(key.substr(ip.size()));
         if (!parts) {
             return true;
@@ -677,35 +694,59 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
         if (after && parts->second <= std::string_view(*after)) {
             return true;
         }
-        if (ids.size() >= maxCandidates) {
+        if (idSpans.size() >= maxCandidates) {
             tooMany = true;
             return false;
         }
-        ids.emplace_back(parts->second);
+        const uint32_t off = static_cast<uint32_t>(idArena.size());
+        idArena.append(parts->second);
+        idSpans.emplace_back(off, static_cast<uint32_t>(parts->second.size()));
         return true;
-    });
+    };
+    if (!lsm_.tryScanRangeSync(scanStart, scanEnd, collectId)) {
+        idArena.clear();
+        idSpans.clear();
+        tooMany = false;
+        co_await lsm_.scanRange(scanStart, scanEnd, collectId);
+    }
     if (tooMany) {
         ++stats_.indexFallbacks;
         co_return std::nullopt;
     }
+    auto spanView = [&idArena](const std::pair<uint32_t, uint32_t>& sp) {
+        return std::string_view(idArena.data() + sp.first, sp.second);
+    };
     if (!range.pointLookup) {
-        std::sort(ids.begin(), ids.end());
+        std::sort(idSpans.begin(), idSpans.end(),
+                  [&](const auto& a, const auto& b) { return spanView(a) < spanView(b); });
     }
     // A truncated-string bucket or a range can name one id more than once only
     // through a stale entry; either way a document is returned once.
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    idSpans.erase(
+        std::unique(idSpans.begin(), idSpans.end(), [&](const auto& a, const auto& b) { return spanView(a) == spanView(b); }),
+        idSpans.end());
 
     uint64_t returnedBytes = 0;
     std::string keyBuf = tablePrefix(prefix, {});
     const size_t keyBaseLen = keyBuf.size();
-    for (const auto& id : ids) {
+    for (size_t idx = 0; idx < idSpans.size(); ++idx) {
+        const std::string_view id = spanView(idSpans[idx]);
         keyBuf.resize(keyBaseLen);
         keyBuf.append(id);
-        auto stored = co_await lsm_.get(keyBuf);
-        if (!stored) {
+        std::string_view rawVal;
+        bool found = false;
+        std::optional<std::string> ownedStored;
+        if (!lsm_.tryGetView(keyBuf, rawVal, found)) {
+            ownedStored = co_await lsm_.get(keyBuf);
+            if (ownedStored) {
+                rawVal = *ownedStored;
+                found = true;
+            }
+        }
+        if (!found) {
             continue;  // stale entry: the document is gone
         }
-        auto view = decodeValue(*stored);
+        auto view = decodeValue(rawVal);
         if (!view || view->format != ValueFormat::JsonDoc) {
             continue;
         }
@@ -735,9 +776,9 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
         }
         if ((budget.limit && out.matched >= budget.limit) || returnedBytes >= budget.returnBytes ||
             out.explain.examinedBytes >= budget.scanBytes) {
-            if (&id != &ids.back()) {
+            if (idx + 1 < idSpans.size()) {
                 out.more = true;
-                out.nextAfter = id;
+                out.nextAfter.assign(id);
             }
             break;
         }

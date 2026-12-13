@@ -53,24 +53,12 @@ namespace timestar::proto {
 // escaped by timestar::buildSeriesKey, so spaces and symbols are allowed.
 // Returns true if valid, false otherwise.
 static bool isValidName(const std::string& s) {
-    if (s.empty())
-        return false;
-    for (char c : s) {
-        if (c == '\0')
-            return false;
-    }
-    return true;
+    return !s.empty() && std::memchr(s.data(), '\0', s.size()) == nullptr;
 }
 
 // Tag values: same rule — any byte except NUL.
 static bool isValidTagValue(const std::string& s) {
-    if (s.empty())
-        return false;
-    for (char c : s) {
-        if (c == '\0')
-            return false;
-    }
-    return true;
+    return !s.empty() && std::memchr(s.data(), '\0', s.size()) == nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -78,8 +66,15 @@ static bool isValidTagValue(const std::string& s) {
 // ---------------------------------------------------------------------------
 
 FastPathResult parseWriteRequestFast(const void* data, size_t size, uint64_t defaultTimestampNs) {
-    // Arena-allocate the WriteRequest for bulk deallocation
-    google::protobuf::Arena arena;
+    // Reuse a shard-local initial arena buffer so typical protobuf write
+    // batches avoid dozens of small malloc/free calls during arena growth.
+    static thread_local std::vector<char> initialArenaBuf(256 * 1024);
+    google::protobuf::ArenaOptions arenaOpts;
+    arenaOpts.initial_block = initialArenaBuf.data();
+    arenaOpts.initial_block_size = initialArenaBuf.size();
+    arenaOpts.start_block_size = 64 * 1024;
+    arenaOpts.max_block_size = 1024 * 1024;
+    google::protobuf::Arena arena(arenaOpts);
     auto* request = google::protobuf::Arena::CreateMessage<::timestar_pb::WriteRequest>(&arena);
 
     if (size > static_cast<size_t>(INT_MAX)) {
@@ -248,9 +243,9 @@ FastPathResult parseWriteRequestFast(const void* data, size_t size, uint64_t def
                     ++result.failedWrites;
                     continue;  // skip the whole point — no usable timestamps
                 }
-                std::vector<uint64_t> timestamps(static_cast<size_t>(tsCount));
-                // RepeatedField<uint64_t>::data() gives direct pointer to packed data
-                std::memcpy(timestamps.data(), wp.timestamps().data(), static_cast<size_t>(tsCount) * sizeof(uint64_t));
+                // Range-construct directly from packed protobuf data (single memcpy, no zero-fill).
+                const auto* tsPtr = wp.timestamps().data();
+                std::vector<uint64_t> timestamps(tsPtr, tsPtr + tsCount);
                 sharedTimestamps = std::make_shared<const std::vector<uint64_t>>(std::move(timestamps));
             }
         }
@@ -345,9 +340,8 @@ FastPathResult parseWriteRequestFast(const void* data, size_t size, uint64_t def
                         continue;
 
                     ffi.type = FastFieldInsert::Type::DOUBLE;
-                    ffi.doubleValues.resize(static_cast<size_t>(valCount));
-                    // Packed doubles — contiguous memcpy
-                    std::memcpy(ffi.doubleValues.data(), vals.data(), static_cast<size_t>(valCount) * sizeof(double));
+                    // Assign directly from packed doubles (single memcpy, no zero-fill).
+                    ffi.doubleValues.assign(vals.data(), vals.data() + valCount);
                     break;
                 }
                 case ::timestar_pb::WriteField::kBoolValues: {
@@ -448,9 +442,8 @@ FastPathResult parseWriteRequestFast(const void* data, size_t size, uint64_t def
                         continue;
 
                     ffi.type = FastFieldInsert::Type::INTEGER;
-                    ffi.integerValues.resize(static_cast<size_t>(valCount));
-                    // Packed int64 — contiguous memcpy
-                    std::memcpy(ffi.integerValues.data(), vals.data(), static_cast<size_t>(valCount) * sizeof(int64_t));
+                    // Assign directly from packed int64s (single memcpy, no zero-fill).
+                    ffi.integerValues.assign(vals.data(), vals.data() + valCount);
                     break;
                 }
                 default:

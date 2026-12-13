@@ -491,7 +491,7 @@ seastar::future<> LsmStore::writeBatch(IndexWriteBatch&& batch) {
                 return finishBackpressureWrite(std::move(*units));
             }
             try {
-                batch.applyTo(*memtable_);
+                batch.applyToMove(*memtable_);
             } catch (...) {
                 pendingWrite_.emplace(std::move(batch));
                 return seastar::make_exception_future<>(std::current_exception());
@@ -522,7 +522,7 @@ seastar::future<> LsmStore::finishBackpressureWrite(seastar::semaphore_units<> u
         auto held = std::move(units);
         co_await wal_->flushBackpressure();
         if (pendingWrite_) {
-            pendingWrite_->applyTo(*memtable_);
+            pendingWrite_->applyToMove(*memtable_);
             pendingWrite_.reset();
         }
     }
@@ -549,7 +549,7 @@ seastar::future<> LsmStore::recoverWriteStateLocked() {
         // Duplicate puts/deletes are idempotent. Keep the owned batch until
         // BOTH WAL staging and complete memtable application have succeeded.
         co_await wal_->append(*pendingWrite_);
-        pendingWrite_->applyTo(*memtable_);
+        pendingWrite_->applyToMove(*memtable_);
         pendingWrite_.reset();
     }
 }
@@ -638,7 +638,7 @@ seastar::future<> LsmStore::scanImpl(const std::string& start, const std::string
             return fut.then([this] { return skipEmpty(); });
         }
         bool tryNext() {
-            if (!sstIter->tryNext()) {
+            if (!sstIter->tryNextCached()) {
                 return false;
             }
             return sstIter->valid() || runIdx + 1 >= runEnd;
