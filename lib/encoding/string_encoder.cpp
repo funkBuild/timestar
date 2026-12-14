@@ -1,14 +1,16 @@
 #include "string_encoder.hpp"
 
+#include <tsl/robin_map.h>
+#include <tsl/robin_set.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 // Maximum decompressed size we'll allocate for string decoding (256MB).
 // Prevents OOM from a crafted payload that claims a multi-GB uncompressed size.
@@ -91,29 +93,40 @@ void StringEncoder::writeVarInt(AlignedBuffer& buffer, uint32_t value) {
     buffer.write(static_cast<uint8_t>(value & 0x7F));
 }
 
-uint32_t StringEncoder::readVarInt(Slice& slice) {
-    uint32_t value = 0;
-    uint32_t shift = 0;
-    uint8_t byte;
-
+// Inline pointer-based varint decoder with a 1-byte fast path (< 128 covers
+// almost all string lengths and dictionary IDs).
+static inline uint32_t readVarIntFast(const uint8_t*& p, const uint8_t* end) {
+    if (p >= end) [[unlikely]] {
+        throw std::runtime_error("Unexpected end of data while reading varint");
+    }
+    uint8_t byte = *p++;
+    if (byte < 0x80) [[likely]] {
+        return byte;
+    }
+    uint32_t value = byte & 0x7F;
+    uint32_t shift = 7;
     do {
-        if (slice.offset >= slice.length_) {
+        if (p >= end) [[unlikely]] {
             throw std::runtime_error("Unexpected end of data while reading varint");
         }
-        byte = slice.data[slice.offset++];
+        byte = *p++;
         value |= (uint32_t(byte & 0x7F) << shift);
         shift += 7;
         if (shift > 28) {
-            // 5th byte: only bits 28-31 fit in uint32_t. Reject if higher bits
-            // are set (byte & 0x70 contributes bits 32-34) or if continuation bit
-            // indicates more bytes.
             if ((byte & 0x80) || (byte & 0x70)) {
                 throw std::runtime_error("VarInt too large for uint32_t");
             }
             break;
         }
     } while (byte & 0x80);
+    return value;
+}
 
+uint32_t StringEncoder::readVarInt(Slice& slice) {
+    const uint8_t* p = slice.data + slice.offset;
+    const uint8_t* const end = slice.data + slice.length_;
+    uint32_t value = readVarIntFast(p, end);
+    slice.offset = static_cast<size_t>(p - slice.data);
     return value;
 }
 
@@ -152,17 +165,25 @@ StringEncoder::CompressedPayload StringEncoder::compressStrings(std::span<const 
     // staging instead of a fresh page-aligned AlignedBuffer per call.
     std::vector<uint8_t>& uncompressed = tlUncompBuf;
     uncompressed.resize(uncompSize);
-    size_t writePos = 0;
+    uint8_t* dst = uncompressed.data();
+    uint8_t* const dstStart = dst;
     for (const auto& str : values) {
         uint32_t len = static_cast<uint32_t>(str.size());
-        while (len >= 0x80) {
-            uncompressed[writePos++] = static_cast<uint8_t>((len & 0x7F) | 0x80);
-            len >>= 7;
+        if (len < 0x80) [[likely]] {
+            *dst++ = static_cast<uint8_t>(len);
+        } else {
+            do {
+                *dst++ = static_cast<uint8_t>((len & 0x7F) | 0x80);
+                len >>= 7;
+            } while (len >= 0x80);
+            *dst++ = static_cast<uint8_t>(len);
         }
-        uncompressed[writePos++] = static_cast<uint8_t>(len & 0x7F);
-        std::memcpy(uncompressed.data() + writePos, str.data(), str.size());
-        writePos += str.size();
+        if (!str.empty()) {
+            std::memcpy(dst, str.data(), str.size());
+            dst += str.size();
+        }
     }
+    const size_t writePos = static_cast<size_t>(dst - dstStart);
     if (writePos != uncompSize) [[unlikely]] {
         throw std::runtime_error("String encoder: varint size mismatch (wrote " + std::to_string(writePos) +
                                  " expected " + std::to_string(uncompSize) + ")");
@@ -295,7 +316,8 @@ void StringEncoder::decode(Slice& encoded, size_t count, std::vector<std::string
     encoded.offset += compressedSize;
 
     // Decode strings
-    Slice uncompSlice(uncompressed.data(), uncompressedSize);
+    const uint8_t* p = uncompressed.data();
+    const uint8_t* const end = p + uncompressedSize;
     out.clear();
     // `count` reaches here from a client-supplied protobuf field, so it must not
     // be trusted to size an allocation: at 32 bytes per std::string a uint32 max
@@ -305,15 +327,15 @@ void StringEncoder::decode(Slice& encoded, size_t count, std::vector<std::string
     // the buffer, so a too-large `count` simply yields fewer strings.
     out.reserve(std::min(static_cast<size_t>(count), static_cast<size_t>(uncompressedSize)));
 
-    for (size_t i = 0; i < count && uncompSlice.offset < uncompSlice.length_; i++) {
-        uint32_t strLen = readVarInt(uncompSlice);
+    for (size_t i = 0; i < count && p < end; ++i) {
+        uint32_t strLen = readVarIntFast(p, end);
 
-        if (strLen > uncompSlice.length_ - uncompSlice.offset) {
+        if (strLen > static_cast<size_t>(end - p)) [[unlikely]] {
             throw std::runtime_error("Invalid string length in encoded data");
         }
 
-        out.emplace_back(reinterpret_cast<const char*>(uncompSlice.data + uncompSlice.offset), strLen);
-        uncompSlice.offset += strLen;
+        out.emplace_back(reinterpret_cast<const char*>(p), strLen);
+        p += strLen;
     }
 }
 
@@ -324,15 +346,16 @@ static constexpr uint32_t STR2_MAGIC = STR2_MAGIC_V;  // "STR2"
 StringEncoder::Dictionary StringEncoder::buildDictionary(std::span<const std::string> values) {
     Dictionary dict;
     dict.entries.reserve(MAX_DICT_ENTRIES);
-    // Use owned string keys to avoid dangling string_view pointers if entries were to reallocate.
-    std::unordered_map<std::string, uint32_t> seen;
+    // Views point into `values` (valid for the entire function), avoiding
+    // duplicate string copies and std::unordered_map node allocations.
+    tsl::robin_set<std::string_view> seen;
     seen.reserve(std::min(values.size(), MAX_DICT_ENTRIES + 1));
 
     size_t totalBytes = 4;  // count(4)
     for (const auto& s : values) {
-        if (seen.find(s) != seen.end())
+        if (!seen.insert(std::string_view(s)).second)
             continue;
-        if (seen.size() >= MAX_DICT_ENTRIES) {
+        if (dict.entries.size() >= MAX_DICT_ENTRIES) {
             return dict;  // valid=false
         }
         // varint size of string length + string data
@@ -347,7 +370,6 @@ StringEncoder::Dictionary StringEncoder::buildDictionary(std::span<const std::st
             return dict;  // valid=false
         }
         dict.entries.push_back(s);
-        seen[s] = static_cast<uint32_t>(dict.entries.size() - 1);
     }
     dict.totalBytes = totalBytes;
     dict.valid = true;
@@ -402,10 +424,10 @@ size_t StringEncoder::encodeDictionaryInto(std::span<const std::string> values, 
     const size_t startPos = target.size();
 
     // Build string -> ID map from dictionary
-    std::unordered_map<std::string_view, uint32_t> idMap;
+    tsl::robin_map<std::string_view, uint32_t> idMap;
     idMap.reserve(dict.entries.size());
     for (uint32_t i = 0; i < dict.entries.size(); ++i) {
-        idMap[dict.entries[i]] = i;
+        idMap.emplace(std::string_view(dict.entries[i]), i);
     }
 
     // Encode values as varint IDs into the reused thread-local staging buffer
@@ -414,20 +436,25 @@ size_t StringEncoder::encodeDictionaryInto(std::span<const std::string> values, 
     const size_t maxBufSize = values.size() * 5;
     std::vector<uint8_t>& uncompressed = tlUncompBuf;
     uncompressed.resize(maxBufSize);
-    size_t writePos = 0;
+    uint8_t* dst = uncompressed.data();
+    uint8_t* const dstStart = dst;
     for (const auto& s : values) {
-        auto it = idMap.find(s);
-        if (it == idMap.end()) {
+        auto it = idMap.find(std::string_view(s));
+        if (it == idMap.end()) [[unlikely]] {
             throw std::runtime_error("String not found in dictionary during encoding");
         }
         uint32_t id = it->second;
-        // Inline varint write for speed
-        while (id >= 0x80) {
-            uncompressed[writePos++] = static_cast<uint8_t>((id & 0x7F) | 0x80);
-            id >>= 7;
+        if (id < 0x80) [[likely]] {
+            *dst++ = static_cast<uint8_t>(id);
+        } else {
+            do {
+                *dst++ = static_cast<uint8_t>((id & 0x7F) | 0x80);
+                id >>= 7;
+            } while (id >= 0x80);
+            *dst++ = static_cast<uint8_t>(id);
         }
-        uncompressed[writePos++] = static_cast<uint8_t>(id & 0x7F);
     }
+    const size_t writePos = static_cast<size_t>(dst - dstStart);
     assert(writePos <= maxBufSize);
 
     // Compress the ID stream with zstd
@@ -498,22 +525,30 @@ size_t StringEncoder::decodeDictionary(Slice& encoded, size_t totalCount, size_t
     validateDecompress(ret, uncompressedSize);
     encoded.offset += compressedSize;
 
-    Slice idSlice(tlDecompBuf.data(), uncompressedSize);
-    out.reserve(out.size() + limitCount);
-    size_t produced = 0;
-    for (size_t i = 0; i < totalCount && idSlice.offset < idSlice.length_; ++i) {
-        uint32_t id = readVarInt(idSlice);
-        if (id >= dictEntries.size()) {
+    const uint8_t* p = tlDecompBuf.data();
+    const uint8_t* const end = p + uncompressedSize;
+    const std::string* const dictPtr = dictEntries.data();
+    const size_t dictSize = dictEntries.size();
+
+    const size_t skipTarget = std::min(skipCount, totalCount);
+    size_t i = 0;
+    for (; i < skipTarget && p < end; ++i) {
+        uint32_t id = readVarIntFast(p, end);
+        if (id >= dictSize) [[unlikely]] {
             throw std::runtime_error("Dictionary ID out of range");
         }
-        if (i < skipCount)
-            continue;
-        if (produced < limitCount) {
-            out.push_back(dictEntries[id]);
-            produced++;
-        } else {
-            break;
+    }
+
+    const size_t remaining = totalCount - i;
+    const size_t emitTarget = std::min(limitCount, remaining);
+    out.reserve(out.size() + std::min(emitTarget, static_cast<size_t>(end - p)));
+    size_t produced = 0;
+    for (; produced < emitTarget && p < end; ++produced) {
+        uint32_t id = readVarIntFast(p, end);
+        if (id >= dictSize) [[unlikely]] {
+            throw std::runtime_error("Dictionary ID out of range");
         }
+        out.push_back(dictPtr[id]);
     }
     return produced;
 }
@@ -591,28 +626,30 @@ size_t StringEncoder::decode(Slice& encoded, size_t totalCount, size_t skipCount
     // decoded block's values while their timestamps remained. TSM now rejects a
     // decoder that shrinks the output, so this would fail the query loudly rather
     // than corrupt memory -- but the contract still belongs here.
-    Slice uncompSlice(uncompressed.data(), uncompressedSize);
-    out.reserve(out.size() + limitCount);
+    const uint8_t* p = uncompressed.data();
+    const uint8_t* const end = p + uncompressedSize;
 
-    size_t produced = 0;
-    for (size_t i = 0; i < totalCount && uncompSlice.offset < uncompSlice.length_; i++) {
-        uint32_t strLen = readVarInt(uncompSlice);
-
-        if (strLen > uncompSlice.length_ - uncompSlice.offset) {
+    const size_t skipTarget = std::min(skipCount, totalCount);
+    size_t i = 0;
+    for (; i < skipTarget && p < end; ++i) {
+        uint32_t strLen = readVarIntFast(p, end);
+        if (strLen > static_cast<size_t>(end - p)) [[unlikely]] {
             throw std::runtime_error("Invalid string length in encoded data");
         }
+        p += strLen;
+    }
 
-        if (i < skipCount) {
-            // Skip: advance pointer without allocating the string
-            uncompSlice.offset += strLen;
-        } else if (produced < limitCount) {
-            out.emplace_back(reinterpret_cast<const char*>(uncompSlice.data + uncompSlice.offset), strLen);
-            uncompSlice.offset += strLen;
-            produced++;
-        } else {
-            // We have enough strings, stop early
-            break;
+    const size_t remaining = totalCount - i;
+    const size_t emitTarget = std::min(limitCount, remaining);
+    out.reserve(out.size() + std::min(emitTarget, static_cast<size_t>(end - p)));
+    size_t produced = 0;
+    for (; produced < emitTarget && p < end; ++produced) {
+        uint32_t strLen = readVarIntFast(p, end);
+        if (strLen > static_cast<size_t>(end - p)) [[unlikely]] {
+            throw std::runtime_error("Invalid string length in encoded data");
         }
+        out.emplace_back(reinterpret_cast<const char*>(p), strLen);
+        p += strLen;
     }
     return produced;
 }

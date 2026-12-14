@@ -161,7 +161,9 @@ void CalculateSumMinMax(const double* values, size_t count, double* outSum, doub
     auto sum0 = hn::Zero(d);
     auto sum1 = hn::Zero(d);
     auto min0 = posInf;
+    auto min1 = posInf;
     auto max0 = negInf;
+    auto max1 = negInf;
 
     size_t i = 0;
     for (; i + 2 * N <= count; i += 2 * N) {
@@ -172,11 +174,13 @@ void CalculateSumMinMax(const double* values, size_t count, double* outSum, doub
         auto nn0 = hn::IsNaN(v0);
         auto nn1 = hn::IsNaN(v1);
         min0 = hn::Min(min0, hn::IfThenElse(nn0, posInf, v0));
-        min0 = hn::Min(min0, hn::IfThenElse(nn1, posInf, v1));
+        min1 = hn::Min(min1, hn::IfThenElse(nn1, posInf, v1));
         max0 = hn::Max(max0, hn::IfThenElse(nn0, negInf, v0));
-        max0 = hn::Max(max0, hn::IfThenElse(nn1, negInf, v1));
+        max1 = hn::Max(max1, hn::IfThenElse(nn1, negInf, v1));
     }
     sum0 = hn::Add(sum0, sum1);
+    min0 = hn::Min(min0, min1);
+    max0 = hn::Max(max0, max1);
     for (; i + N <= count; i += N) {
         auto v = hn::LoadU(d, &values[i]);
         sum0 = hn::Add(sum0, v);
@@ -206,22 +210,36 @@ void CalculateSumMinMax(const double* values, size_t count, double* outSum, doub
 }
 
 // SIMD-optimized variance: sum of squared differences from mean.
+// Unrolled ×4 with independent FMA accumulators to hide FMA latency.
 double CalculateVariance(const double* values, size_t count, double mean) {
     const hn::ScalableTag<double> d;
     const size_t N = hn::Lanes(d);
 
-    auto mean_vec = hn::Set(d, mean);
-    auto sum_sq_diff = hn::Zero(d);
+    const auto mean_vec = hn::Set(d, mean);
+    auto sum0 = hn::Zero(d);
+    auto sum1 = hn::Zero(d);
+    auto sum2 = hn::Zero(d);
+    auto sum3 = hn::Zero(d);
     size_t i = 0;
 
-    // Main SIMD loop: compute (value - mean)^2 using MulAdd
+    for (; i + 4 * N <= count; i += 4 * N) {
+        auto d0 = hn::Sub(hn::LoadU(d, &values[i]), mean_vec);
+        auto d1 = hn::Sub(hn::LoadU(d, &values[i + N]), mean_vec);
+        auto d2 = hn::Sub(hn::LoadU(d, &values[i + 2 * N]), mean_vec);
+        auto d3 = hn::Sub(hn::LoadU(d, &values[i + 3 * N]), mean_vec);
+        sum0 = hn::MulAdd(d0, d0, sum0);
+        sum1 = hn::MulAdd(d1, d1, sum1);
+        sum2 = hn::MulAdd(d2, d2, sum2);
+        sum3 = hn::MulAdd(d3, d3, sum3);
+    }
+    sum0 = hn::Add(hn::Add(sum0, sum1), hn::Add(sum2, sum3));
+
     for (; i + N <= count; i += N) {
-        auto vals = hn::LoadU(d, &values[i]);
-        auto diff = hn::Sub(vals, mean_vec);
-        sum_sq_diff = hn::MulAdd(diff, diff, sum_sq_diff);
+        auto diff = hn::Sub(hn::LoadU(d, &values[i]), mean_vec);
+        sum0 = hn::MulAdd(diff, diff, sum0);
     }
 
-    double variance = hn::ReduceSum(d, sum_sq_diff);
+    double variance = hn::ReduceSum(d, sum0);
 
     // Scalar tail
     for (; i < count; ++i) {
@@ -233,21 +251,30 @@ double CalculateVariance(const double* values, size_t count, double mean) {
 }
 
 // SIMD-optimized dot product: a[i] * b[i] accumulated via MulAdd.
+// Unrolled ×4 with independent FMA accumulators to hide FMA latency.
 double DotProduct(const double* a, const double* b, size_t count) {
     const hn::ScalableTag<double> d;
     const size_t N = hn::Lanes(d);
 
-    auto sum_vec = hn::Zero(d);
+    auto sum0 = hn::Zero(d);
+    auto sum1 = hn::Zero(d);
+    auto sum2 = hn::Zero(d);
+    auto sum3 = hn::Zero(d);
     size_t i = 0;
 
-    // Main SIMD loop
+    for (; i + 4 * N <= count; i += 4 * N) {
+        sum0 = hn::MulAdd(hn::LoadU(d, &a[i]), hn::LoadU(d, &b[i]), sum0);
+        sum1 = hn::MulAdd(hn::LoadU(d, &a[i + N]), hn::LoadU(d, &b[i + N]), sum1);
+        sum2 = hn::MulAdd(hn::LoadU(d, &a[i + 2 * N]), hn::LoadU(d, &b[i + 2 * N]), sum2);
+        sum3 = hn::MulAdd(hn::LoadU(d, &a[i + 3 * N]), hn::LoadU(d, &b[i + 3 * N]), sum3);
+    }
+    sum0 = hn::Add(hn::Add(sum0, sum1), hn::Add(sum2, sum3));
+
     for (; i + N <= count; i += N) {
-        auto a_vals = hn::LoadU(d, &a[i]);
-        auto b_vals = hn::LoadU(d, &b[i]);
-        sum_vec = hn::MulAdd(a_vals, b_vals, sum_vec);
+        sum0 = hn::MulAdd(hn::LoadU(d, &a[i]), hn::LoadU(d, &b[i]), sum0);
     }
 
-    double dot = hn::ReduceSum(d, sum_vec);
+    double dot = hn::ReduceSum(d, sum0);
 
     // Scalar tail
     for (; i < count; ++i) {

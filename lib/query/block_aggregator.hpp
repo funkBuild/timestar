@@ -204,13 +204,25 @@ public:
             singleBucketState_->count += timestamps.size();
         } else {
             // Timestamps are monotonic within a block: batch consecutive
-            // same-bucket runs into one hash lookup + bulk count add.
+            // same-bucket runs into one lookup + bulk count add. Predict the
+            // immediately following bucket to avoid a 64-bit hardware division
+            // on regular streams.
             const size_t n = timestamps.size();
             size_t i = 0;
+            uint64_t nextExpected = 0;
+            bool haveExpected = false;
             while (i < n) {
-                uint64_t bucket = (timestamps[i] / interval_) * interval_;
+                const uint64_t ts = timestamps[i];
+                uint64_t bucket;
+                if (haveExpected && ts >= nextExpected && (ts - nextExpected) < interval_) [[likely]] {
+                    bucket = nextExpected;
+                } else {
+                    bucket = (ts / interval_) * interval_;
+                }
                 const size_t j = bucketRunEnd(timestamps, i, n, bucket);
                 bucketStates_[bucket].count += j - i;
+                nextExpected = bucket + interval_;
+                haveExpected = (nextExpected > bucket);
                 i = j;
             }
         }
@@ -392,8 +404,16 @@ private:
     void foldSortedMultiBucket(const std::vector<uint64_t>& timestamps, const std::vector<double>& values,
                                size_t startIdx, size_t endIdx) {
         size_t i = startIdx;
+        uint64_t nextExpected = 0;
+        bool haveExpected = false;
         while (i < endIdx) {
-            uint64_t bucket = (timestamps[i] / interval_) * interval_;
+            const uint64_t ts = timestamps[i];
+            uint64_t bucket;
+            if (haveExpected && ts >= nextExpected && (ts - nextExpected) < interval_) [[likely]] {
+                bucket = nextExpected;
+            } else {
+                bucket = (ts / interval_) * interval_;
+            }
             const size_t j = bucketRunEnd(timestamps, i, endIdx, bucket);
             auto& state = bucketStates_[bucket];
             if (methodAware_ && (j - i) >= 4) {
@@ -403,6 +423,8 @@ private:
                     addToState(state, values[k], timestamps[k]);
                 }
             }
+            nextExpected = bucket + interval_;
+            haveExpected = (nextExpected > bucket);
             i = j;
         }
     }

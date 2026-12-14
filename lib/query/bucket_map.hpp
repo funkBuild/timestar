@@ -66,17 +66,21 @@ public:
         // for the copy constructor of the non-const iterator.
         template <bool OtherConst>
             requires(Const && !OtherConst)
-        Iter(const Iter<OtherConst>& o) : map_(o.map_), index_(o.index_) {}
+        Iter(const Iter<OtherConst>& o)
+            : map_(o.map_), index_(o.index_), blockIdx_(o.blockIdx_), cur_(o.cur_), blockEnd_(o.blockEnd_) {}
 
-        reference operator*() const { return map_->entry(index_); }
-        pointer operator->() const { return &map_->entry(index_); }
-        Iter& operator++() {
+        [[gnu::always_inline]] reference operator*() const { return *cur_; }
+        [[gnu::always_inline]] pointer operator->() const { return cur_; }
+        [[gnu::always_inline]] Iter& operator++() {
             ++index_;
+            if (++cur_ == blockEnd_) [[unlikely]] {
+                advanceBlock();
+            }
             return *this;
         }
         Iter operator++(int) {
             Iter copy = *this;
-            ++index_;
+            ++(*this);
             return copy;
         }
         friend bool operator==(const Iter& a, const Iter& b) { return a.index_ == b.index_; }
@@ -87,9 +91,33 @@ public:
         template <bool>
         friend class Iter;
         using MapPtr = std::conditional_t<Const, const BucketMap*, BucketMap*>;
-        Iter(MapPtr map, size_t index) : map_(map), index_(index) {}
+        Iter(MapPtr map, size_t index) : map_(map), index_(index) {
+            if (map_ && index_ < map_->size_) {
+                size_t offset = 0;
+                BucketMap::locate(index_, blockIdx_, offset);
+                pointer base = map_->blocks_[blockIdx_];
+                cur_ = base + offset;
+                blockEnd_ = base + BucketMap::blockCapacity(blockIdx_);
+            }
+        }
+        Iter(MapPtr map, size_t index, size_t blockIdx, pointer cur, pointer blockEnd) noexcept
+            : map_(map), index_(index), blockIdx_(blockIdx), cur_(cur), blockEnd_(blockEnd) {}
+        [[gnu::noinline]] void advanceBlock() {
+            ++blockIdx_;
+            if (map_ && index_ < map_->size_) {
+                pointer base = map_->blocks_[blockIdx_];
+                cur_ = base;
+                blockEnd_ = base + BucketMap::blockCapacity(blockIdx_);
+            } else {
+                cur_ = nullptr;
+                blockEnd_ = nullptr;
+            }
+        }
         MapPtr map_ = nullptr;
         size_t index_ = 0;
+        size_t blockIdx_ = 0;
+        pointer cur_ = nullptr;
+        pointer blockEnd_ = nullptr;
     };
     using iterator = Iter<false>;
     using const_iterator = Iter<true>;
@@ -137,7 +165,20 @@ public:
     // most series never approach.
     void reserve(size_t) noexcept {}
 
-    V& operator[](uint64_t key) {
+    [[gnu::always_inline]] V& operator[](uint64_t key) {
+        if (size_ > 0) [[likely]] {
+            if (sorted_ && key == maxKey_) [[likely]] {
+                return (tailCur_ - 1)->second;
+            }
+            if (key > maxKey_ && tailCur_ < tailEnd_) [[likely]] {
+                value_type* slot = tailCur_++;
+                ::new (static_cast<void*>(slot))
+                    value_type(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple());
+                maxKey_ = key;
+                hint_ = size_++;
+                return slot->second;
+            }
+        }
         const size_t found = findIndex(key);
         if (found != kNone) {
             return entry(found).second;
@@ -146,13 +187,36 @@ public:
     }
 
     template <class... Args>
-    std::pair<iterator, bool> try_emplace(uint64_t key, Args&&... args) {
+    [[gnu::always_inline]] std::pair<iterator, bool> try_emplace(uint64_t key, Args&&... args) {
+        if (size_ > 0 && key > maxKey_ && tailCur_ < tailEnd_) [[likely]] {
+            value_type* slot = tailCur_++;
+            ::new (static_cast<void*>(slot)) value_type(std::piecewise_construct, std::forward_as_tuple(key),
+                                                        std::forward_as_tuple(std::forward<Args>(args)...));
+            maxKey_ = key;
+            const size_t idx = size_++;
+            hint_ = idx;
+            return {iterator(this, idx, blocks_.size() - 1, slot, tailEnd_), true};
+        }
         const size_t found = findIndex(key);
         if (found != kNone) {
             return {iterator(this, found), false};
         }
         append(key, std::forward<Args>(args)...);
         return {iterator(this, size_ - 1), true};
+    }
+
+    // Fast monotonic append when the caller guarantees key > maxKey_ (or map is empty).
+    template <class... Args>
+    [[gnu::always_inline]] V& appendOrdered(uint64_t key, Args&&... args) {
+        if (tailCur_ < tailEnd_) [[likely]] {
+            value_type* slot = tailCur_++;
+            ::new (static_cast<void*>(slot)) value_type(std::piecewise_construct, std::forward_as_tuple(key),
+                                                        std::forward_as_tuple(std::forward<Args>(args)...));
+            maxKey_ = key;
+            hint_ = size_++;
+            return slot->second;
+        }
+        return append(key, std::forward<Args>(args)...).second;
     }
 
     template <class... Args>
@@ -234,6 +298,7 @@ public:
         } else if (sorted_) {
             maxKey_ = entry(size_ - 1).first;
         }
+        syncTail();
         // Unsorted: maxKey_ may now exceed every key, which only makes the
         // "larger than everything" shortcut miss; it is never wrong.
     }
@@ -257,6 +322,8 @@ public:
         hint_ = 0;
         maxKey_ = 0;
         sorted_ = true;
+        tailCur_ = nullptr;
+        tailEnd_ = nullptr;
     }
 
 private:
@@ -317,12 +384,36 @@ private:
         std::allocator<value_type>().deallocate(blocks_[block], blockCapacity(block));
     }
 
+    void syncTail() noexcept {
+        if (blocks_.empty()) {
+            tailCur_ = nullptr;
+            tailEnd_ = nullptr;
+            return;
+        }
+        size_t block, offset;
+        locate(size_, block, offset);
+        if (block < blocks_.size()) {
+            tailCur_ = blocks_[block] + offset;
+            tailEnd_ = blocks_[block] + blockCapacity(block);
+        } else {
+            tailCur_ = nullptr;
+            tailEnd_ = nullptr;
+        }
+    }
+
     template <class... Args>
     value_type& append(uint64_t key, Args&&... args) {
         size_t block, offset;
         locate(size_, block, offset);
         if (block == blocks_.size()) {
-            blocks_.push_back(std::allocator<value_type>().allocate(blockCapacity(block)));
+            const size_t cap = blockCapacity(block);
+            value_type* mem = std::allocator<value_type>().allocate(cap);
+            blocks_.push_back(mem);
+            tailCur_ = mem;
+            tailEnd_ = mem + cap;
+        } else if (tailCur_ == nullptr) {
+            tailCur_ = blocks_[block] + offset;
+            tailEnd_ = blocks_[block] + blockCapacity(block);
         }
         value_type* slot = blocks_[block] + offset;
         ::new (static_cast<void*>(slot)) value_type(std::piecewise_construct, std::forward_as_tuple(key),
@@ -331,6 +422,7 @@ private:
         maxKey_ = (size_ == 0) ? key : std::max(maxKey_, key);
         hint_ = size_;
         ++size_;
+        tailCur_ = slot + 1;
         return *slot;
     }
 
@@ -451,6 +543,8 @@ private:
         hint_ = 0;
         maxKey_ = 0;
         sorted_ = true;
+        tailCur_ = nullptr;
+        tailEnd_ = nullptr;
     }
 
     void copyFrom(const BucketMap& o) {
@@ -470,6 +564,8 @@ private:
         hint_ = o.hint_;
         maxKey_ = o.maxKey_;
         sorted_ = o.sorted_;
+        tailCur_ = o.tailCur_;
+        tailEnd_ = o.tailEnd_;
         o.blocks_.clear();
         o.slots_.clear();
         o.size_ = 0;
@@ -477,12 +573,16 @@ private:
         o.hint_ = 0;
         o.maxKey_ = 0;
         o.sorted_ = true;
+        o.tailCur_ = nullptr;
+        o.tailEnd_ = nullptr;
     }
 
     std::vector<value_type*> blocks_;
     size_t size_ = 0;
     uint64_t maxKey_ = 0;  // largest key present (meaningful when size_ > 0)
     bool sorted_ = true;   // entries are in ascending key order
+    value_type* tailCur_ = nullptr;
+    value_type* tailEnd_ = nullptr;
 
     // Lookup acceleration; none of it is part of the map's value.
     mutable size_t hint_ = 0;              // index of the last entry hit or appended

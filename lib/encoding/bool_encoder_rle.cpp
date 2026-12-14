@@ -92,9 +92,33 @@ size_t BoolEncoderRLE::encodeInto(const std::vector<bool>& values, AlignedBuffer
     const unsigned long* wordPtr = it._M_p;
     const unsigned int bitOff = it._M_offset;  // 0 for a fresh vector
 
+    // Local staging buffer avoids per-run AlignedBuffer::write capacity checks.
+    // A single 64-bit word can emit at most 1 multi-byte varint (<=10 bytes) +
+    // 63 single-byte varints = 73 bytes, so flushing when used >= 900 leaves
+    // plenty of headroom in a 1024-byte stack buffer.
+    uint8_t chunk[1024];
+    uint8_t* outPtr = chunk;
+    auto flushChunk = [&]() {
+        if (outPtr != chunk) {
+            target.write_array(chunk, static_cast<size_t>(outPtr - chunk));
+            outPtr = chunk;
+        }
+    };
+    auto emitVarint = [&](uint64_t v) {
+        if (v < 0x80) [[likely]] {
+            *outPtr++ = static_cast<uint8_t>(v);
+        } else {
+            while (v >= 0x80) {
+                *outPtr++ = static_cast<uint8_t>(v | 0x80);
+                v >>= 7;
+            }
+            *outPtr++ = static_cast<uint8_t>(v);
+        }
+    };
+
     // Write the initial value byte.
-    bool currentValue = values[0];
-    target.write<uint8_t>(currentValue ? 1 : 0);
+    uint64_t prevBit = values[0] ? 1ULL : 0ULL;
+    *outPtr++ = static_cast<uint8_t>(prevBit);
 
     uint64_t runLength = 0;
 
@@ -104,94 +128,87 @@ size_t BoolEncoderRLE::encodeInto(const std::vector<bool>& values, AlignedBuffer
     const unsigned int tailBits = totalBits % 64;  // leftover bits in last word
 
     for (size_t w = 0; w < fullWords; ++w) {
-        unsigned long word = wordPtr[w];
-
-        // Mask out bits before bitOff in the very first word.
-        unsigned long mask = ~0UL;
+        const uint64_t word = wordPtr[w];
         unsigned int lowBit = 0;
-        unsigned int highBit = 64;  // one-past-end within this word
-        if (w == 0 && bitOff != 0) {
+        uint64_t transitions;
+        if (w == 0 && bitOff != 0) [[unlikely]] {
             lowBit = bitOff;
-            mask = ~0UL << bitOff;  // zero out bits [0, bitOff)
+            // Bit bitOff is values[0] == prevBit, so transitions can only occur at > bitOff.
+            transitions = (bitOff < 63) ? ((word ^ (word << 1)) & (~0ULL << (bitOff + 1))) : 0ULL;
+        } else {
+            // Bit i transitions from bit (i-1) (or prevBit for i==0) iff set in transitions.
+            transitions = word ^ ((word << 1) | prevBit);
         }
+        prevBit = word >> 63;
 
-        // XOR the word against the current run value to find transitions.
-        unsigned long xorWord = (word ^ (currentValue ? ~0UL : 0UL)) & mask;
-
-        if (xorWord == 0) {
-            // Entire (masked) word matches the current run value.
-            runLength += (highBit - lowBit);
+        if (transitions == 0) {
+            runLength += (64U - lowBit);
             continue;
         }
 
-        // There are one or more transitions inside this word.
-        // Walk through them using ctz (count trailing zeros).
-        unsigned int pos = lowBit;
-        while (xorWord != 0) {
-            unsigned int tz = __builtin_ctzll(xorWord);
-            unsigned int transitionBit = tz;  // absolute bit position in word
-
-            // Bits [pos, transitionBit) continue the current run.
-            runLength += (transitionBit - pos);
-            writeVarint(target, runLength);
-            currentValue = !currentValue;
-            runLength = 0;
-            pos = transitionBit;
-
-            // Clear all bits up to and including transitionBit.
-            // We need to clear the lowest set bit and also recompute xorWord
-            // for the new run value from position pos onward.
-            // Recompute: XOR of remaining bits with the NEW expected value.
-            unsigned long remainMask = (pos < 63) ? (~0UL << pos) : (pos == 63 ? (1UL << 63) : 0UL);
-            xorWord = (word ^ (currentValue ? ~0UL : 0UL)) & remainMask;
+        if (outPtr >= chunk + 900) [[unlikely]] {
+            flushChunk();
         }
 
-        // Remaining bits [pos, highBit) are part of the current run.
-        runLength += (highBit - pos);
+        // First transition in the word finishes runLength (which may span multiple words).
+        unsigned int tz = static_cast<unsigned int>(__builtin_ctzll(transitions));
+        runLength += (tz - lowBit);
+        emitVarint(runLength);
+        unsigned int pos = tz;
+        transitions &= transitions - 1;
+
+        // Every subsequent run inside the same 64-bit word has length in [1, 63] (< 0x80).
+        while (transitions != 0) {
+            tz = static_cast<unsigned int>(__builtin_ctzll(transitions));
+            *outPtr++ = static_cast<uint8_t>(tz - pos);
+            pos = tz;
+            transitions &= transitions - 1;
+        }
+        runLength = 64U - pos;
     }
 
     // Handle the tail (partial last word).
     if (tailBits > 0) {
-        unsigned long word = wordPtr[fullWords];
-
-        // Only bits [0, tailBits) are valid in this word.
-        // But if fullWords == 0 and bitOff != 0, we also need to skip [0, bitOff).
-        unsigned int lowBit = 0;
-        if (fullWords == 0 && bitOff != 0) {
-            lowBit = bitOff;
+        const uint64_t word = wordPtr[fullWords];
+        const unsigned int lowBit = (fullWords == 0) ? bitOff : 0U;
+        const uint64_t validMask = (1ULL << tailBits) - 1ULL;  // tailBits in [1, 63]
+        uint64_t transitions;
+        if (fullWords == 0 && bitOff != 0) [[unlikely]] {
+            transitions = (bitOff + 1 < tailBits) ? ((word ^ (word << 1)) & validMask & (~0ULL << (bitOff + 1))) : 0ULL;
+        } else if (fullWords == 0) {
+            transitions = (word ^ ((word << 1) | prevBit)) & validMask & ~1ULL;
+        } else {
+            transitions = (word ^ ((word << 1) | prevBit)) & validMask;
         }
 
-        // Mask: only bits [lowBit, tailBits) are valid.
-        unsigned long mask = ((tailBits < 64) ? (1UL << tailBits) : 0UL) - 1UL;
-        if (lowBit > 0) {
-            mask &= ~((1UL << lowBit) - 1UL);
-        }
-
-        unsigned long xorWord = (word ^ (currentValue ? ~0UL : 0UL)) & mask;
-
-        if (xorWord == 0) {
+        if (transitions == 0) {
             runLength += (tailBits - lowBit);
         } else {
-            unsigned int pos = lowBit;
-            while (xorWord != 0) {
-                unsigned int tz = __builtin_ctzll(xorWord);
-                unsigned int transitionBit = tz;
-
-                runLength += (transitionBit - pos);
-                writeVarint(target, runLength);
-                currentValue = !currentValue;
-                runLength = 0;
-                pos = transitionBit;
-
-                unsigned long remainMask = mask & ((pos < 63) ? (~0UL << pos) : (pos == 63 ? (1UL << 63) : 0UL));
-                xorWord = (word ^ (currentValue ? ~0UL : 0UL)) & remainMask;
+            if (outPtr >= chunk + 900) [[unlikely]] {
+                flushChunk();
             }
-            runLength += (tailBits - pos);
+            unsigned int tz = static_cast<unsigned int>(__builtin_ctzll(transitions));
+            runLength += (tz - lowBit);
+            emitVarint(runLength);
+            unsigned int pos = tz;
+            transitions &= transitions - 1;
+
+            while (transitions != 0) {
+                tz = static_cast<unsigned int>(__builtin_ctzll(transitions));
+                *outPtr++ = static_cast<uint8_t>(tz - pos);
+                pos = tz;
+                transitions &= transitions - 1;
+            }
+            runLength = tailBits - pos;
         }
     }
 
     // Write the final run.
-    writeVarint(target, runLength);
+    if (outPtr >= chunk + 1000) [[unlikely]] {
+        flushChunk();
+    }
+    emitVarint(runLength);
+    flushChunk();
 
 #else
     // -----------------------------------------------------------------------
@@ -245,6 +262,74 @@ size_t BoolEncoderRLE::decode(Slice& encoded, size_t nToSkip, size_t length, std
     out.resize(basePos + length);
     size_t writePos = basePos;
 
+#ifdef __GLIBCXX__
+    // Direct 64-bit word accumulator onto libstdc++'s packed vector<bool> storage.
+    // Eliminates per-run std::fill overhead (critical for dense ~2-bit runs).
+    static_assert(sizeof(unsigned long) == 8, "Word-level RLE decode assumes 64-bit unsigned long");
+    auto outIt = out.begin() + static_cast<std::ptrdiff_t>(basePos);
+    unsigned long* wordPtr = outIt._M_p;
+    unsigned int bitOff = outIt._M_offset;
+    uint64_t curWord = (bitOff > 0) ? (static_cast<uint64_t>(*wordPtr) & ((1ULL << bitOff) - 1ULL)) : 0ULL;
+
+    auto emitBits = [&](size_t count, bool val) {
+        const unsigned int space = 64U - bitOff;
+        if (count < space) {
+            if (val) {
+                curWord |= ((1ULL << count) - 1ULL) << bitOff;
+            }
+            bitOff += static_cast<unsigned int>(count);
+            return;
+        }
+        if (val) {
+            curWord |= (~0ULL << bitOff);
+        }
+        *wordPtr++ = curWord;
+        count -= space;
+
+        const uint64_t fillWord = val ? ~0ULL : 0ULL;
+        const size_t full = count >> 6;
+        if (full > 0) {
+            std::fill_n(wordPtr, full, static_cast<unsigned long>(fillWord));
+            wordPtr += full;
+            count &= 63U;
+        }
+        curWord = (val && count > 0) ? ((1ULL << count) - 1ULL) : 0ULL;
+        bitOff = static_cast<unsigned int>(count);
+    };
+
+    if (leftover > 0) {
+        const size_t toEmit = std::min(leftover, length);
+        emitBits(toEmit, currentValue);
+        writePos += toEmit;
+        length -= toEmit;
+        currentValue = !currentValue;
+    }
+
+    const uint8_t* ptr = encoded.data + encoded.offset;
+    const uint8_t* const end = encoded.data + encoded.length_;
+    while (length > 0 && ptr < end) {
+        uint64_t runLen;
+        const uint8_t first = *ptr;
+        if ((first & 0x80) == 0) [[likely]] {
+            runLen = first;
+            ++ptr;
+        } else {
+            encoded.offset = static_cast<size_t>(ptr - encoded.data);
+            runLen = readVarint(encoded);
+            ptr = encoded.data + encoded.offset;
+        }
+        const size_t toEmit = std::min(static_cast<size_t>(runLen), length);
+        emitBits(toEmit, currentValue);
+        writePos += toEmit;
+        length -= toEmit;
+        currentValue = !currentValue;
+    }
+    encoded.offset = static_cast<size_t>(ptr - encoded.data);
+
+    if (bitOff > 0) {
+        *wordPtr = (*wordPtr & (~0UL << bitOff)) | static_cast<unsigned long>(curWord);
+    }
+#else
     // Phase 2a: Emit leftover from the straddling run (if any).
     if (leftover > 0) {
         const size_t toEmit = std::min(leftover, length);
@@ -263,6 +348,7 @@ size_t BoolEncoderRLE::decode(Slice& encoded, size_t nToSkip, size_t length, std
         length -= toEmit;
         currentValue = !currentValue;
     }
+#endif
 
     // A short stream used to throw from here. It now trims and REPORTS instead,
     // so every decoder signals a shortfall the same way and the block-level

@@ -20,8 +20,10 @@
 #include <tsl/robin_set.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <seastar/core/when_all.hh>
@@ -1197,19 +1199,10 @@ tsl::robin_map<std::string, HttpWriteHandler::CoalesceCandidate> HttpWriteHandle
     candidates.reserve(
         std::min(batch.writes.size() * 2, std::max<size_t>(1024, lastUniqueSeries + lastUniqueSeries / 4)));
 
-    // One-entry series memo: consecutive writes usually share measurement and
-    // tags, in which case the key prefix and the shared tag map are reused.
-    bool memoValid = false;
-    std::string_view memoMeasurement;
-    const PlainTag* memoTags = nullptr;
-    size_t memoTagCount = 0;
-    std::string measurement;  // hoisted: reused capacity across writes
-    std::string seriesKeyPrefix;
-    std::shared_ptr<const std::map<std::string, std::string>> sharedTags;
-    std::string seriesKey;
-    std::string scratchKey;  // names/values as std::string for the validators
-    std::string scratchValue;
-
+    // Multi-entry series group cache (front-ended by a 1-entry pointer check):
+    // consecutive writes OR interleaved multi-host batches reuse both
+    // `seriesKeyPrefix` and `sharedTags` without rebuilding std::map or
+    // allocating shared_ptr on every write.
     auto sameTags = [](const PlainTag* a, size_t na, const PlainTag* b, size_t nb) {
         if (na != nb)
             return false;
@@ -1220,13 +1213,62 @@ tsl::robin_map<std::string, HttpWriteHandler::CoalesceCandidate> HttpWriteHandle
         return true;
     };
 
+    auto isValidView = [](std::string_view sv) noexcept {
+        return !sv.empty() && std::memchr(sv.data(), '\0', sv.size()) == nullptr;
+    };
+
+    struct PlainGroupKey {
+        std::string_view measurement;
+        const PlainTag* tags;
+        size_t tagCount;
+        size_t hash;
+
+        bool operator==(const PlainGroupKey& o) const noexcept {
+            if (hash != o.hash || tagCount != o.tagCount || measurement != o.measurement)
+                return false;
+            for (size_t i = 0; i < tagCount; ++i) {
+                if (tags[i].key != o.tags[i].key || tags[i].value != o.tags[i].value)
+                    return false;
+            }
+            return true;
+        }
+    };
+    struct PlainGroupKeyHash {
+        size_t operator()(const PlainGroupKey& k) const noexcept { return k.hash; }
+    };
+    struct PlainGroupCached {
+        std::string seriesKeyPrefix;
+        std::shared_ptr<const std::map<std::string, std::string>> sharedTags;
+    };
+
+    auto hashGroup = [](std::string_view meas, const PlainTag* tags, size_t tagCount) noexcept -> size_t {
+        size_t h = std::hash<std::string_view>{}(meas);
+        for (size_t i = 0; i < tagCount; ++i) {
+            h ^= std::hash<std::string_view>{}(tags[i].key) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<std::string_view>{}(tags[i].value) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    };
+
+    tsl::robin_map<PlainGroupKey, PlainGroupCached, PlainGroupKeyHash> groupCache;
+    groupCache.reserve(64);
+
+    bool memoValid = false;
+    std::string_view memoMeasurement;
+    const PlainTag* memoTags = nullptr;
+    size_t memoTagCount = 0;
+    const PlainGroupCached* memoEntry = nullptr;
+    std::string seriesKey;
+    std::string scratchKey;  // only used on validation error or cache miss
+    std::string scratchValue;
+
     for (const auto& write : batch.writes) {
         totalWritesProcessed++;
 
         try {
-            measurement.assign(write.measurement);
-            {
-                auto err = validateName(measurement, "Measurement name");
+            if (!isValidView(write.measurement)) [[unlikely]] {
+                scratchKey.assign(write.measurement);
+                auto err = validateName(scratchKey, "Measurement name");
                 if (!err.empty())
                     throw std::invalid_argument(err);
             }
@@ -1236,49 +1278,75 @@ tsl::robin_map<std::string, HttpWriteHandler::CoalesceCandidate> HttpWriteHandle
             const PlainTag* tags = batch.tags.data() + write.tagsBegin;
             const size_t tagCount = write.tagsEnd - write.tagsBegin;
 
-            const bool memoHit =
-                memoValid && memoMeasurement == write.measurement && sameTags(tags, tagCount, memoTags, memoTagCount);
-            if (!memoHit) {
-                memoValid = false;  // invalidate while rebuilding
+            const PlainGroupCached* group = nullptr;
+            if (memoValid && memoMeasurement == write.measurement && sameTags(tags, tagCount, memoTags, memoTagCount)) {
+                group = memoEntry;
+            } else {
+                const PlainGroupKey gkey{write.measurement, tags, tagCount,
+                                         hashGroup(write.measurement, tags, tagCount)};
+                auto git = groupCache.find(gkey);
+                if (git != groupCache.end()) {
+                    group = &git->second;
+                } else {
+                    std::map<std::string, std::string> localTags;
+                    for (size_t i = 0; i < tagCount; ++i) {
+                        if (!isValidView(tags[i].key)) [[unlikely]] {
+                            scratchKey.assign(tags[i].key);
+                            throw std::invalid_argument(validateName(scratchKey, "Tag key '" + scratchKey + "'"));
+                        }
+                        if (!isValidView(tags[i].value)) [[unlikely]] {
+                            scratchKey.assign(tags[i].key);
+                            scratchValue.assign(tags[i].value);
+                            throw std::invalid_argument(
+                                validateTagValue(scratchValue, "Tag value for '" + scratchKey + "'"));
+                        }
+                        localTags.emplace(tags[i].key, tags[i].value);
+                    }
 
-                std::map<std::string, std::string> localTags;
-                for (size_t i = 0; i < tagCount; ++i) {
-                    scratchKey.assign(tags[i].key);
-                    if (!isValidName(scratchKey)) [[unlikely]]
-                        throw std::invalid_argument(validateName(scratchKey, "Tag key '" + scratchKey + "'"));
-                    scratchValue.assign(tags[i].value);
-                    if (!isValidTagValue(scratchValue)) [[unlikely]]
-                        throw std::invalid_argument(
-                            validateTagValue(scratchValue, "Tag value for '" + scratchKey + "'"));
-                    localTags[scratchKey] = scratchValue;
+                    PlainGroupCached created;
+                    size_t prefixLen = write.measurement.size();
+                    for (const auto& [tagKey, tagValue] : localTags) {
+                        prefixLen += 2 + tagKey.size() + tagValue.size();
+                    }
+                    created.seriesKeyPrefix.reserve(prefixLen);
+                    created.seriesKeyPrefix.append(write.measurement);
+                    for (const auto& [tagKey, tagValue] : localTags) {
+                        created.seriesKeyPrefix.push_back(',');
+                        created.seriesKeyPrefix.append(tagKey);
+                        created.seriesKeyPrefix.push_back('=');
+                        created.seriesKeyPrefix.append(tagValue);
+                    }
+                    created.sharedTags =
+                        std::make_shared<const std::map<std::string, std::string>>(std::move(localTags));
+
+                    // Emplacing into groupCache may rehash and invalidate memoEntry.
+                    memoValid = false;
+                    auto [insIt, _] = groupCache.emplace(gkey, std::move(created));
+                    group = &insIt->second;
                 }
-
-                seriesKeyPrefix = measurement;
-                for (const auto& [tagKey, tagValue] : localTags) {
-                    seriesKeyPrefix += ",";
-                    seriesKeyPrefix += tagKey;
-                    seriesKeyPrefix += "=";
-                    seriesKeyPrefix += tagValue;
-                }
-
-                sharedTags = std::make_shared<const std::map<std::string, std::string>>(std::move(localTags));
-
                 memoMeasurement = write.measurement;
                 memoTags = tags;
                 memoTagCount = tagCount;
+                memoEntry = group;
                 memoValid = true;
             }
+
+            const std::string& seriesKeyPrefix = group->seriesKeyPrefix;
+            const auto& sharedTags = group->sharedTags;
 
             for (uint32_t f = write.fieldsBegin; f < write.fieldsEnd; ++f) {
                 const PlainField& field = batch.fields[f];
 
-                scratchKey.assign(field.name);
-                if (!isValidName(scratchKey)) [[unlikely]]
+                if (!isValidView(field.name)) [[unlikely]] {
+                    scratchKey.assign(field.name);
                     throw std::invalid_argument(validateName(scratchKey, "Field name '" + scratchKey + "'"));
+                }
 
-                seriesKey = seriesKeyPrefix;
-                seriesKey += " ";
-                seriesKey += field.name;
+                seriesKey.clear();
+                seriesKey.reserve(seriesKeyPrefix.size() + 1 + field.name.size());
+                seriesKey.append(seriesKeyPrefix);
+                seriesKey.push_back(' ');
+                seriesKey.append(field.name);
 
                 TSMValueType valueType;
                 switch (field.kind) {
@@ -1712,13 +1780,11 @@ void HttpWriteHandler::accumulateMultiWritePoint(MultiWritePoint& point, BatchAc
                 // knownSeries is a shard-local persistent cache that avoids redundant
                 // cross-shard metadata RPCs for series we've already indexed.
                 {
-                    if (seenMF.insert(seriesId).second) {
-                        if (!knownSeriesContains(seriesId)) {
-                            knownSeriesInsert(seriesId);
-                            auto [mnTs, mxTs] = tsRange();
-                            metaOps.push_back(MetaOp{TSMValueType::Float, point.measurement, fieldName, *sharedTags,
-                                                     mnTs, mxTs, seriesId});
-                        }
+                    if (!knownSeriesContains(seriesId) && seenMF.insert(seriesId).second) {
+                        knownSeriesInsert(seriesId);
+                        auto [mnTs, mxTs] = tsRange();
+                        metaOps.push_back(MetaOp{TSMValueType::Float, point.measurement, fieldName, *sharedTags, mnTs,
+                                                 mxTs, seriesId});
                     }
                 }
 
@@ -1739,13 +1805,11 @@ void HttpWriteHandler::accumulateMultiWritePoint(MultiWritePoint& point, BatchAc
 
                 // Track metadata before potential move - deduplicate by SeriesId128.
                 {
-                    if (seenMF.insert(seriesId).second) {
-                        if (!knownSeriesContains(seriesId)) {
-                            knownSeriesInsert(seriesId);
-                            auto [mnTs, mxTs] = tsRange();
-                            metaOps.push_back(MetaOp{TSMValueType::Boolean, point.measurement, fieldName, *sharedTags,
-                                                     mnTs, mxTs, seriesId});
-                        }
+                    if (!knownSeriesContains(seriesId) && seenMF.insert(seriesId).second) {
+                        knownSeriesInsert(seriesId);
+                        auto [mnTs, mxTs] = tsRange();
+                        metaOps.push_back(MetaOp{TSMValueType::Boolean, point.measurement, fieldName, *sharedTags, mnTs,
+                                                 mxTs, seriesId});
                     }
                 }
 
@@ -1770,13 +1834,11 @@ void HttpWriteHandler::accumulateMultiWritePoint(MultiWritePoint& point, BatchAc
 
                 // Track metadata before potential move - deduplicate by SeriesId128.
                 {
-                    if (seenMF.insert(seriesId).second) {
-                        if (!knownSeriesContains(seriesId)) {
-                            knownSeriesInsert(seriesId);
-                            auto [mnTs, mxTs] = tsRange();
-                            metaOps.push_back(MetaOp{TSMValueType::String, point.measurement, fieldName, *sharedTags,
-                                                     mnTs, mxTs, seriesId});
-                        }
+                    if (!knownSeriesContains(seriesId) && seenMF.insert(seriesId).second) {
+                        knownSeriesInsert(seriesId);
+                        auto [mnTs, mxTs] = tsRange();
+                        metaOps.push_back(MetaOp{TSMValueType::String, point.measurement, fieldName, *sharedTags, mnTs,
+                                                 mxTs, seriesId});
                     }
                 }
 
@@ -1797,13 +1859,11 @@ void HttpWriteHandler::accumulateMultiWritePoint(MultiWritePoint& point, BatchAc
 
                 // Track metadata before potential move - deduplicate by SeriesId128.
                 {
-                    if (seenMF.insert(seriesId).second) {
-                        if (!knownSeriesContains(seriesId)) {
-                            knownSeriesInsert(seriesId);
-                            auto [mnTs, mxTs] = tsRange();
-                            metaOps.push_back(MetaOp{TSMValueType::Integer, point.measurement, fieldName, *sharedTags,
-                                                     mnTs, mxTs, seriesId});
-                        }
+                    if (!knownSeriesContains(seriesId) && seenMF.insert(seriesId).second) {
+                        knownSeriesInsert(seriesId);
+                        auto [mnTs, mxTs] = tsRange();
+                        metaOps.push_back(MetaOp{TSMValueType::Integer, point.measurement, fieldName, *sharedTags, mnTs,
+                                                 mxTs, seriesId});
                     }
                 }
 
@@ -1880,15 +1940,15 @@ std::string HttpWriteHandler::createErrorResponse(const std::string& error) {
 }
 
 std::string HttpWriteHandler::createSuccessResponse(int64_t pointsWritten) {
-    // Create JSON object directly
-    auto response = glz::obj{"status", "success", "points_written", pointsWritten};
-
-    std::string buffer;
-    auto ec = glz::write_json(response, buffer);
-    if (ec) {
-        return timestar::http::jsonError("Failed to serialize success response");
-    }
-    return buffer;
+    char numBuf[32];
+    auto [ptr, ec] = std::to_chars(numBuf, numBuf + sizeof(numBuf), pointsWritten);
+    static constexpr std::string_view kPrefix = "{\"status\":\"success\",\"points_written\":";
+    std::string out;
+    out.reserve(kPrefix.size() + static_cast<size_t>(ptr - numBuf) + 1);
+    out.append(kPrefix);
+    out.append(numBuf, static_cast<size_t>(ptr - numBuf));
+    out.push_back('}');
+    return out;
 }
 
 std::string HttpWriteHandler::createPartialFailureResponse(int64_t pointsWritten, int64_t failedWrites,
@@ -1974,7 +2034,7 @@ seastar::future<> HttpWriteHandler::handleProtobufWrite(std::string_view body, u
     std::vector<std::vector<TimeStarInsert<std::string>>> shardStringInserts(shardCount);
     std::vector<std::vector<TimeStarInsert<int64_t>>> shardIntegerInserts(shardCount);
     std::vector<MetaOp> allMetaOps;
-    std::unordered_set<SeriesId128, SeriesId128::Hash> seenMF;
+    tsl::robin_set<SeriesId128, SeriesId128::Hash> seenMF;
 
     // Validate identifier limits for the WHOLE request up front (mirrors the
     // JSON path's validateArraySizes) so an oversized measurement/field/tag
@@ -2001,28 +2061,27 @@ seastar::future<> HttpWriteHandler::handleProtobufWrite(std::string_view body, u
         if (!timestampBatch || timestampBatch->timestamps != ffi.timestamps)
             timestampBatch = std::make_shared<const SharedTimestampBatch>(ffi.timestamps);
 
-        // Track metadata (deduplicate by SeriesId128)
-        if (seenMF.insert(seriesId).second) {
-            if (!knownSeriesContains(seriesId)) {
-                knownSeriesInsert(seriesId);
-                TSMValueType vtype;
-                switch (ffi.type) {
-                    case timestar::proto::FastFieldInsert::Type::DOUBLE:
-                        vtype = TSMValueType::Float;
-                        break;
-                    case timestar::proto::FastFieldInsert::Type::BOOL:
-                        vtype = TSMValueType::Boolean;
-                        break;
-                    case timestar::proto::FastFieldInsert::Type::STRING:
-                        vtype = TSMValueType::String;
-                        break;
-                    case timestar::proto::FastFieldInsert::Type::INTEGER:
-                        vtype = TSMValueType::Integer;
-                        break;
-                }
-                const uint64_t mnTs = timestampBatch->min, mxTs = timestampBatch->max;
-                allMetaOps.push_back(MetaOp{vtype, ffi.measurement, ffi.fieldName, *ffi.tags, mnTs, mxTs, seriesId});
+        // Track metadata (deduplicate by SeriesId128) — check persistent shard-local
+        // cache first so steady-state writes never allocate into seenMF.
+        if (!knownSeriesContains(seriesId) && seenMF.insert(seriesId).second) {
+            knownSeriesInsert(seriesId);
+            TSMValueType vtype;
+            switch (ffi.type) {
+                case timestar::proto::FastFieldInsert::Type::DOUBLE:
+                    vtype = TSMValueType::Float;
+                    break;
+                case timestar::proto::FastFieldInsert::Type::BOOL:
+                    vtype = TSMValueType::Boolean;
+                    break;
+                case timestar::proto::FastFieldInsert::Type::STRING:
+                    vtype = TSMValueType::String;
+                    break;
+                case timestar::proto::FastFieldInsert::Type::INTEGER:
+                    vtype = TSMValueType::Integer;
+                    break;
             }
+            const uint64_t mnTs = timestampBatch->min, mxTs = timestampBatch->max;
+            allMetaOps.push_back(MetaOp{vtype, ffi.measurement, ffi.fieldName, *ffi.tags, mnTs, mxTs, seriesId});
         }
 
         // Build TimeStarInsert directly from FastFieldInsert — move value

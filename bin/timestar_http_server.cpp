@@ -1,10 +1,15 @@
 #include "config/timestar_config.hpp"
 #include "core/engine.hpp"
 #include "core/placement_table.hpp"
+#include "docstore/doc_store.hpp"
+#include "docstore/table_ops.hpp"
 #include "http/content_negotiation.hpp"
 #include "http/http_auth.hpp"
 #include "http/http_delete_handler.hpp"
 #include "http/http_derived_query_handler.hpp"
+#include "http/http_docdb_handler.hpp"
+#include "http/http_dynamodb_handler.hpp"
+#include "http/http_kv_handler.hpp"
 #include "http/http_metadata_handler.hpp"
 #include "http/http_query_handler.hpp"
 #include "http/http_retention_handler.hpp"
@@ -55,6 +60,15 @@ static constexpr uint64_t HEALTH_COMPACTION_FAILURE_THRESHOLD = 5;
 
 // Per-shard stream handler pointer, used to call stop() during shutdown.
 static thread_local timestar::http::HttpStreamHandler* g_streamHandler = nullptr;
+
+// The document store (keyed tables + document collections). A separate
+// sharded service with its own LSM per shard; started only when
+// [docstore] enabled = true.
+seastar::sharded<timestar::docstore::DocStore> g_docstore;
+static std::atomic<bool> g_docstoreStarted{false};
+// Per-shard document handler pointer, used to drain change-feed connections
+// during shutdown.
+static thread_local timestar::http::HttpDocDbHandler* g_docDbHandler = nullptr;
 
 // Readiness flag — set true after all engines are initialized.
 // Used by /health for Kubernetes readiness probes.
@@ -178,6 +192,18 @@ void set_routes(routes& r) {
 
     auto* derivedQueryHandler = emplaceHandler(new timestar::http::HttpDerivedQueryHandler(&g_engine));
     derivedQueryHandler->registerRoutes(r, authToken());
+
+    if (g_docstoreStarted.load(std::memory_order_acquire)) {
+        auto* kvHandler = emplaceHandler(new timestar::http::HttpKvHandler(&g_docstore));
+        kvHandler->registerRoutes(r, authToken());
+
+        auto* docDbHandler = emplaceHandler(new timestar::http::HttpDocDbHandler(&g_docstore));
+        docDbHandler->registerRoutes(r, authToken());
+        g_docDbHandler = docDbHandler;
+
+        auto* dynamoDbHandler = emplaceHandler(new timestar::http::HttpDynamoDbHandler(&g_docstore));
+        dynamoDbHandler->registerRoutes(r, authToken());
+    }
 
     r.add(operation_type::GET, url("/"), new function_handler([](const_req /*req*/) {
               return "{\"message\":\"TimeStar HTTP "
@@ -426,6 +452,35 @@ int main(int argc, char** argv) {
             g_engine.invoke_on_all([](Engine& engine) { return engine.startBackgroundTasks(); }).get();
 
             timestar::http_log.info("Engine initialized successfully with background tasks");
+
+            // Document store: its own sharded service and LSM, beside the engine.
+            if (timestar::config().docstore.enabled) {
+                timestar::http_log.info("Starting document store on all shards...");
+                g_docstore.start().get();
+                try {
+                    auto docBgGroup = seastar::create_scheduling_group(
+                                          "docstore_bg", timestar::config().engine.io_priority.compaction_shares)
+                                          .get();
+                    g_docstore
+                        .invoke_on_all([docBgGroup](timestar::docstore::DocStore& store) {
+                            store.setBackgroundSchedulingGroup(docBgGroup);
+                            return store.start();
+                        })
+                        .get();
+                    // Table store: one catalogue on every shard, and any
+                    // transaction that was decided but not fully applied.
+                    timestar::docstore::table::TableOps(g_docstore).recover().get();
+                } catch (...) {
+                    timestar::http_log.error("Document store failed to start: {}", std::current_exception());
+                    g_docstore.invoke_on_all([](timestar::docstore::DocStore& store) { return store.stop(); }).get();
+                    g_docstore.stop().get();
+                    g_engine.invoke_on_all([](Engine& engine) { return engine.stop(); }).get();
+                    g_engine.stop().get();
+                    throw;
+                }
+                g_docstoreStarted.store(true, std::memory_order_release);
+            }
+
             g_ready.store(true, std::memory_order_release);
 
             // STEP 2: Create stop signal handler
@@ -502,7 +557,11 @@ int main(int argc, char** argv) {
                 server->listen(seastar::socket_address(seastar::net::inet_address("0.0.0.0"), port), httpLo).get();
             } catch (const std::exception& e) {
                 timestar::http_log.error("Failed to start HTTP server: {}", e.what());
-                // Clean up engine before exiting
+                // Clean up the stores before exiting
+                if (g_docstoreStarted.load(std::memory_order_acquire)) {
+                    g_docstore.invoke_on_all([](timestar::docstore::DocStore& store) { return store.stop(); }).get();
+                    g_docstore.stop().get();
+                }
                 g_engine.invoke_on_all([](Engine& engine) { return engine.stop(); }).get();
                 g_engine.stop().get();
                 throw;
@@ -517,6 +576,10 @@ int main(int argc, char** argv) {
             timestar::http_log.info("  POST /query    - Query time series data");
             timestar::http_log.info("  POST /delete   - Delete time series data");
             timestar::http_log.info("  POST /subscribe - Subscribe to streaming data (SSE)");
+            if (g_docstoreStarted.load(std::memory_order_acquire)) {
+                timestar::http_log.info("  *    /kv/...    - Keyed tables (document store)");
+                timestar::http_log.info("  *    /docdb/... - Document collections (document store)");
+            }
             timestar::http_log.info("  GET  /metrics  - Prometheus metrics");
             timestar::http_log.info("  GET  /version  - Build version info");
 
@@ -531,12 +594,32 @@ int main(int argc, char** argv) {
             timestar::http_log.info("Shutting down (timeout: {}s)...", timeoutSec);
 
             auto doShutdown = [&]() -> seastar::future<> {
+                if (g_docstoreStarted.load(std::memory_order_acquire)) {
+                    // Reject new subscriptions and wake every idle change-feed
+                    // stream BEFORE server->stop() waits for active HTTP
+                    // connections to finish.
+                    co_await seastar::smp::invoke_on_all([] {
+                        if (g_docDbHandler)
+                            g_docDbHandler->beginShutdown();
+                    });
+                    co_await g_docstore.invoke_on_all(
+                        [](timestar::docstore::DocStore& store) { store.closeSubscribers(); });
+                }
                 co_await server->stop();
                 co_await seastar::smp::invoke_on_all([] {
                     if (g_streamHandler)
                         return g_streamHandler->stop();
                     return seastar::make_ready_future<>();
                 });
+                if (g_docstoreStarted.load(std::memory_order_acquire)) {
+                    co_await seastar::smp::invoke_on_all([] {
+                        if (g_docDbHandler)
+                            return g_docDbHandler->stop();
+                        return seastar::make_ready_future<>();
+                    });
+                    co_await g_docstore.invoke_on_all([](timestar::docstore::DocStore& store) { return store.stop(); });
+                    co_await g_docstore.stop();
+                }
                 co_await g_engine.invoke_on_all([](Engine& engine) { return engine.stop(); });
                 co_await g_engine.stop();
             };

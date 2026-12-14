@@ -176,6 +176,57 @@ struct StreamingConfig {
     uint32_t heartbeat_interval_seconds = 15;
 };
 
+// The document store: keyed tables and document collections, served from the
+// same process as the time-series engine but with its own LSM instance per
+// shard (shard_N/docstore/) — no shared SSTables, WAL, memtables or caches.
+// See docs/api-kv.md and docs/api-docdb.md.
+struct DocStoreConfig {
+    bool enabled = false;
+    // Memtable bytes that trigger a flush, per shard.
+    uint64_t write_buffer_size = 16 * 1024 * 1024;
+    // Flush once the active WAL holds this many bytes even if the memtable is
+    // small. Overwrite-heavy tables (a few MB of live data rewritten all day)
+    // never fill a memtable, so without this their WAL would grow forever.
+    uint64_t max_wal_bytes = 64 * 1024 * 1024;
+    // Decompressed-block cache for the whole server; divided by shard count.
+    uint64_t block_cache_bytes = 64 * 1024 * 1024;
+    // Largest single item (document or keyed value) accepted.
+    uint64_t max_item_bytes = 1 * 1024 * 1024;
+    // Largest request body (insertMany batches).
+    uint64_t max_body_bytes = 32 * 1024 * 1024;
+    // "always": a write is acknowledged after its WAL record is fsynced
+    // (group commit). "interval": acknowledged once buffered; durable within
+    // ~100 ms.
+    std::string wal_sync_mode = "always";
+    // Target size of one page of a range read / document scan.
+    uint64_t page_bytes = 1 * 1024 * 1024;
+    uint32_t bloom_filter_bits = 10;
+    uint32_t block_size = 16384;
+    // Change feed: events buffered per subscriber before it is told to resync.
+    uint32_t feed_queue_size = 1000;
+    uint32_t max_subscribers_per_shard = 1000;
+
+    // --- Adaptive indexes (document collections only) ---
+    // "off": never track or build. "advise": track usage and report what
+    // would be built. "auto": build and drop indexes from observed usage.
+    std::string index_mode = "advise";
+    // A collection is eligible only once a scan of it reads at least this much.
+    uint64_t index_min_collection_bytes = 64 * 1024;
+    uint32_t index_max_per_collection = 4;
+    // Decayed count of documents examined-but-not-matched that justifies an index.
+    uint64_t index_create_wasted_docs = 50000;
+    // ...provided the condition matches at most this fraction of what it examines,
+    double index_max_selectivity = 0.25;
+    // ...and it has been observed for at least this long.
+    uint32_t index_min_observation_seconds = 600;
+    uint32_t index_stats_half_life_seconds = 3600;
+    // An index nobody has used for this long is dropped.
+    uint32_t index_idle_days = 30;
+    // Use the index only while it narrows the collection to at most this fraction.
+    double index_max_candidate_fraction = 0.5;
+    uint32_t index_backfill_chunk_docs = 256;
+};
+
 // I/O scheduling shares for Seastar's fair queue. Higher shares = more disk
 // bandwidth under contention. When only one class has pending I/O, it gets
 // full bandwidth regardless of share count.
@@ -269,6 +320,7 @@ struct TimestarConfigParseable {
     IndexConfig index;
     EngineConfig engine;
     StreamingConfig streaming;
+    DocStoreConfig docstore;
 };
 
 struct TimestarConfig {
@@ -278,6 +330,7 @@ struct TimestarConfig {
     IndexConfig index;
     EngineConfig engine;
     StreamingConfig streaming;
+    DocStoreConfig docstore;
     SeastarConfig seastar;
 
     // Validate config values. Returns a list of error strings (empty = valid).
@@ -392,8 +445,26 @@ struct glz::meta<timestar::StreamingConfig> {
 };
 
 template <>
+struct glz::meta<timestar::DocStoreConfig> {
+    using T = timestar::DocStoreConfig;
+    static constexpr auto value =
+        object("enabled", &T::enabled, "write_buffer_size", &T::write_buffer_size, "max_wal_bytes", &T::max_wal_bytes,
+               "block_cache_bytes", &T::block_cache_bytes, "max_item_bytes", &T::max_item_bytes, "max_body_bytes",
+               &T::max_body_bytes, "wal_sync_mode", &T::wal_sync_mode, "page_bytes", &T::page_bytes,
+               "bloom_filter_bits", &T::bloom_filter_bits, "block_size", &T::block_size, "feed_queue_size",
+               &T::feed_queue_size, "max_subscribers_per_shard", &T::max_subscribers_per_shard, "index_mode",
+               &T::index_mode, "index_min_collection_bytes", &T::index_min_collection_bytes, "index_max_per_collection",
+               &T::index_max_per_collection, "index_create_wasted_docs", &T::index_create_wasted_docs,
+               "index_max_selectivity", &T::index_max_selectivity, "index_min_observation_seconds",
+               &T::index_min_observation_seconds, "index_stats_half_life_seconds", &T::index_stats_half_life_seconds,
+               "index_idle_days", &T::index_idle_days, "index_max_candidate_fraction", &T::index_max_candidate_fraction,
+               "index_backfill_chunk_docs", &T::index_backfill_chunk_docs);
+};
+
+template <>
 struct glz::meta<timestar::TimestarConfigParseable> {
     using T = timestar::TimestarConfigParseable;
-    static constexpr auto value = object("server", &T::server, "storage", &T::storage, "http", &T::http, "index",
-                                         &T::index, "engine", &T::engine, "streaming", &T::streaming);
+    static constexpr auto value =
+        object("server", &T::server, "storage", &T::storage, "http", &T::http, "index", &T::index, "engine", &T::engine,
+               "streaming", &T::streaming, "docstore", &T::docstore);
 };

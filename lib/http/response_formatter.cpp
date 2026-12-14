@@ -298,13 +298,59 @@ static constexpr size_t SLICE_ELEMENTS = 8192;
 static_assert(SLICE_ELEMENTS <= kYieldChunkPoints);
 static_assert(SLICE_ELEMENTS * (MAX_DOUBLE_LEN + 1) + SLICE_SLACK <= StreamedBody::kSegmentBytes / 2);
 
-// Write a uint64_t slice using glz::to_chars (digit-pair tables).
+// Write a uint64_t slice. Sorted nanosecond timestamps share their top digits
+// over 1,000-second (10^12 ns) spans, so caching the formatted high prefix
+// avoids the 128-bit division and formats only the low 12 digits via digit-pair
+// table lookups. Byte-for-byte identical to glz::to_chars for every uint64_t.
 inline size_t appendUint64Slice(BodyBuffer& buf, size_t pos, const std::vector<uint64_t>& arr, size_t from, size_t to) {
     return appendUninitialized(buf, pos, (to - from) * (MAX_INT_LEN + 1) + SLICE_SLACK, [&](char* p) {
+        using short_decimal_detail::kDigitPairs;
+        constexpr uint64_t kSpan = 1'000'000'000'000ULL;  // 10^12
+        uint64_t baseVal = 0;
+        char hiBuf[16] = {};
+        size_t hiLen = 0;
+
+        auto write4 = [](char* dst, uint32_t v) {
+            const uint32_t a = v / 100u;
+            const uint32_t b = v - a * 100u;
+            std::memcpy(dst, kDigitPairs + a * 2, 2);
+            std::memcpy(dst + 2, kDigitPairs + b * 2, 2);
+        };
+
         for (size_t i = from; i < to; ++i) {
             if (i > 0)
                 *p++ = ',';
-            p = glz::to_chars(p, arr[i]);
+            const uint64_t v = arr[i];
+            uint64_t delta;
+            if (hiLen != 0 && v >= baseVal && (delta = v - baseVal) < kSpan) [[likely]] {
+                // Fast path: hi prefix is already formatted in hiBuf (at most 8 bytes).
+                std::memcpy(p, hiBuf, 8);
+                p += hiLen;
+            } else if (v >= kSpan) {
+                const uint64_t hi = v / kSpan;
+                baseVal = hi * kSpan;
+                delta = v - baseVal;
+                char* hiEnd = glz::to_chars(hiBuf, hi);
+                hiLen = static_cast<size_t>(hiEnd - hiBuf);
+                std::memcpy(p, hiBuf, 8);
+                p += hiLen;
+            } else {
+                p = glz::to_chars(p, v);
+                continue;
+            }
+
+            const uint32_t top4 = static_cast<uint32_t>(delta / 100'000'000ULL);
+            const uint32_t rem8 = static_cast<uint32_t>(delta - static_cast<uint64_t>(top4) * 100'000'000ULL);
+            write4(p, top4);
+            if (rem8 == 0) {
+                std::memcpy(p + 4, "00000000", 8);
+            } else {
+                const uint32_t mid4 = rem8 / 10000u;
+                const uint32_t bot4 = rem8 - mid4 * 10000u;
+                write4(p + 4, mid4);
+                write4(p + 8, bot4);
+            }
+            p += 12;
         }
         return p;
     });
@@ -365,13 +411,49 @@ inline size_t appendBoolSlice(BodyBuffer& buf, size_t pos, const std::vector<boo
     });
 }
 
-// Write a string slice.
+// Write a string slice, batching runs of plain (unescaped) strings into a
+// single buffer reservation instead of two reserveAt() calls per element.
 inline size_t appendStringSlice(BodyBuffer& buf, size_t pos, const std::vector<std::string>& arr, size_t from,
                                 size_t to) {
-    for (size_t i = from; i < to; ++i) {
-        if (i > 0)
-            pos = appendChar(buf, pos, ',');
-        pos = appendJsonString(buf, pos, arr[i]);
+    constexpr size_t kMaxBatchBytes = StreamedBody::kSegmentBytes / 2;
+    size_t i = from;
+    while (i < to) {
+        size_t batchEnd = i;
+        size_t batchBytes = 0;
+        while (batchEnd < to) {
+            const std::string& s = arr[batchEnd];
+            if (needsEscaping(s)) [[unlikely]] {
+                break;
+            }
+            const size_t need = (batchEnd > 0 ? 1 : 0) + s.size() + 2;
+            if (batchEnd > i && batchBytes + need > kMaxBatchBytes) {
+                break;
+            }
+            batchBytes += need;
+            ++batchEnd;
+        }
+        if (batchEnd > i) {
+            pos = appendUninitialized(buf, pos, batchBytes, [&](char* p) {
+                for (size_t k = i; k < batchEnd; ++k) {
+                    if (k > 0)
+                        *p++ = ',';
+                    const std::string& s = arr[k];
+                    *p++ = '"';
+                    if (!s.empty()) {
+                        std::memcpy(p, s.data(), s.size());
+                        p += s.size();
+                    }
+                    *p++ = '"';
+                }
+                return p;
+            });
+            i = batchEnd;
+        } else {
+            if (i > 0)
+                pos = appendChar(buf, pos, ',');
+            pos = appendJsonStringEscaped(buf, pos, arr[i]);
+            ++i;
+        }
     }
     return pos;
 }

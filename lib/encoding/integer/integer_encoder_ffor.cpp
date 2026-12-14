@@ -48,30 +48,49 @@ void DoDZigZagEncodeAndMinMax(const uint64_t* HWY_RESTRICT base, uint64_t* HWY_R
     const hn::ScalableTag<uint64_t> du;
     const size_t N = hn::Lanes(du);
 
-    auto vmin = hn::Set(du, *min_out);
-    auto vmax = hn::Set(du, *max_out);
+    auto vmin0 = hn::Set(du, *min_out);
+    auto vmax0 = hn::Set(du, *max_out);
+    auto vmin1 = vmin0;
+    auto vmax1 = vmax0;
 
     size_t i = 0;
+    for (; i + 2 * N <= count; i += 2 * N) {
+        auto v0a = hn::LoadU(du, &base[i]);
+        auto v1a = hn::LoadU(du, &base[i + 1]);
+        auto v2a = hn::LoadU(du, &base[i + 2]);
+        auto v0b = hn::LoadU(du, &base[i + N]);
+        auto v1b = hn::LoadU(du, &base[i + N + 1]);
+        auto v2b = hn::LoadU(du, &base[i + N + 2]);
+
+        // dod = v2 + v0 - 2*v1 (wrap-around uint64_t == signed two's complement)
+        auto doda = hn::Sub(hn::Add(v2a, v0a), hn::ShiftLeft<1>(v1a));
+        auto dodb = hn::Sub(hn::Add(v2b, v0b), hn::ShiftLeft<1>(v1b));
+
+        auto xa = hn::BitCast(di, doda);
+        auto xb = hn::BitCast(di, dodb);
+        auto zza = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(xa), hn::ShiftRight<63>(xa)));
+        auto zzb = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(xb), hn::ShiftRight<63>(xb)));
+
+        hn::StoreU(zza, du, &out[i]);
+        hn::StoreU(zzb, du, &out[i + N]);
+
+        vmin0 = hn::Min(vmin0, zza);
+        vmax0 = hn::Max(vmax0, zza);
+        vmin1 = hn::Min(vmin1, zzb);
+        vmax1 = hn::Max(vmax1, zzb);
+    }
+    auto vmin = hn::Min(vmin0, vmin1);
+    auto vmax = hn::Max(vmax0, vmax1);
     for (; i + N <= count; i += N) {
-        // 3-point stencil loads (unaligned; overlapping windows of base)
         auto v0 = hn::LoadU(du, &base[i]);
         auto v1 = hn::LoadU(du, &base[i + 1]);
         auto v2 = hn::LoadU(du, &base[i + 2]);
 
-        // dod = (v2 - v1) - (v1 - v0)  — wrap-around == signed two's complement
-        auto dod = hn::Sub(hn::Sub(v2, v1), hn::Sub(v1, v0));
-
-        // ZigZag encode: (x << 1) ^ (x >> 63)
-        // ShiftRight on signed int64_t is arithmetic (sign-extending) in Highway.
+        auto dod = hn::Sub(hn::Add(v2, v0), hn::ShiftLeft<1>(v1));
         auto x = hn::BitCast(di, dod);
-        auto shifted = hn::ShiftLeft<1>(x);
-        auto sign = hn::ShiftRight<63>(x);
-        auto zz = hn::BitCast(du, hn::Xor(shifted, sign));
+        auto zz = hn::BitCast(du, hn::Xor(hn::ShiftLeft<1>(x), hn::ShiftRight<63>(x)));
 
-        // Store zigzag-encoded values
         hn::StoreU(zz, du, &out[i]);
-
-        // Track unsigned min/max
         vmin = hn::Min(vmin, zz);
         vmax = hn::Max(vmax, zz);
     }
@@ -212,23 +231,32 @@ void encodeBlock(const uint64_t* values, size_t count, AlignedBuffer& buf, uint6
 
     uint8_t bw_full = bitsForRange(max_val - min_val);
 
-    // 2. Build per-value bit-width histogram (relative to min)
-    //    bw_hist[k] = count of values whose (value - min_val) needs exactly k bits.
-    std::array<uint32_t, 65> bw_hist{};
-    for (size_t i = 0; i < count; ++i) {
-        uint64_t delta = values[i] - min_val;
-        // std::countl_zero is defined for 0 (returns 64), avoiding a branch.
-        uint8_t vbw = static_cast<uint8_t>(std::bit_width(delta));
-        bw_hist[vbw]++;
+    // 2. Build per-value bit-width histogram (relative to min) using 4 independent
+    //    banks to eliminate store-to-load forwarding stalls when adjacent deltas
+    //    share the same bit-width (common for sorted timestamps).
+    std::array<uint16_t, 65> h0{}, h1{}, h2{}, h3{};
+    size_t hi = 0;
+    for (; hi + 4 <= count; hi += 4) {
+        h0[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
+        h1[static_cast<uint8_t>(std::bit_width(values[hi + 1] - min_val))]++;
+        h2[static_cast<uint8_t>(std::bit_width(values[hi + 2] - min_val))]++;
+        h3[static_cast<uint8_t>(std::bit_width(values[hi + 3] - min_val))]++;
+    }
+    for (; hi < count; ++hi) {
+        h0[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
+    }
+    std::array<uint16_t, 65> bw_hist;
+    for (size_t k = 0; k < 65; ++k) {
+        bw_hist[k] = static_cast<uint16_t>(h0[k] + h1[k] + h2[k] + h3[k]);
     }
 
     // 3. Suffix sum: suffix[k] = number of values needing > k bits.
     //    A value needing k bits fits in a field of width w iff w >= k.
     //    So exceptions for candidate width `cand` = suffix[cand].
-    std::array<uint32_t, 65> suffix{};
+    std::array<uint16_t, 65> suffix{};
     suffix[64] = 0;  // no value needs > 64 bits
     for (int k = 63; k >= 0; --k) {
-        suffix[k] = suffix[k + 1] + bw_hist[k + 1];
+        suffix[k] = static_cast<uint16_t>(suffix[k + 1] + bw_hist[k + 1]);
     }
 
     // 4. Find the bit-width that minimizes total encoded size
@@ -586,8 +614,9 @@ void encodeImpl(std::span<const uint64_t> values, AlignedBuffer& buf) {
     auto& zigzag = scratch.zigzag;
     zigzag.resize(BS);  // ensure capacity; only reallocates on first call
 
-    // Estimate: header + base + worst-case packed data per block
-    buf.reserve(buf.size() + num_blocks * (16 + BS * 8));
+    // Estimate: header + ~4 bytes/value (covers typical sorted timestamps without
+    // over-allocating 8 MB up front; AlignedBuffer::reserve grows geometrically if wider).
+    buf.reserve(buf.size() + num_blocks * (16 + BS * 4));
 
     // State carried across blocks for delta-of-delta encoding.
     // `val_idx` tracks our position in the input values array.

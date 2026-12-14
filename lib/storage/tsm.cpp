@@ -1620,17 +1620,37 @@ seastar::future<> TSM::readBlockBatch(const BlockBatch& batch, uint64_t startTim
     // shared large reads (series regions sit back to back in the file).
     auto batchBuf = co_await coalescedDmaRead(batch.startOffset, batch.totalSize);
 
-    // Decode all blocks in this batch into a single flat TSMBlock.
-    // Blocks within a batch are contiguous and sorted by offset (= time order),
-    // so appending sequentially produces sorted output.
+    // Pre-scan block headers already in batchBuf to reserve exact output capacity
+    // once, avoiding repeated geometric reallocations across multi-block batches.
+    size_t reservePoints = 0;
+    {
+        uint32_t off = 0;
+        for (const auto& block : batch.blocks) {
+            if (block.minTime >= startTime && block.maxTime <= endTime && block.size >= BLOCK_HEADER_SIZE) {
+                uint32_t tsSize = 0;
+                uint32_t tsBytes = 0;
+                std::memcpy(&tsSize, batchBuf.get() + off + 1, sizeof(tsSize));
+                std::memcpy(&tsBytes, batchBuf.get() + off + 5, sizeof(tsBytes));
+                if (tsBytes <= block.size - BLOCK_HEADER_SIZE && timestampCountIsPlausible(tsSize, tsBytes)) {
+                    reservePoints += tsSize;
+                }
+            }
+            off += block.size;
+        }
+    }
+
     auto flatBlock = std::make_unique<TSMBlock<T>>(0);
+    if (reservePoints > 0) {
+        flatBlock->timestamps.reserve(reservePoints);
+        flatBlock->values.reserve(reservePoints);
+    }
 
     uint32_t bufferOffset = 0;
     for (const auto& block : batch.blocks) {
         // Fully-contained blocks (index bounds prove every point passes the time
         // filter) decode with sentinel bounds — hits the branch-free timestamp
         // decode fast path with identical results.
-        const bool fullyContained = block.minTime >= startTime && block.maxTime < endTime;
+        const bool fullyContained = block.minTime >= startTime && block.maxTime <= endTime;
         decodeBlockFlat<T>(batchBuf.get() + bufferOffset, block.size, fullyContained ? 0 : startTime,
                            fullyContained ? UINT64_MAX : endTime, flatBlock->timestamps, flatBlock->values, stringDict);
         bufferOffset += block.size;
@@ -1733,26 +1753,40 @@ seastar::future<> TSM::readSeriesBatched(const SeriesId128& seriesId, uint64_t s
 template <typename Fold>
 void TSM::decodeBlockAndFold(Slice& blockSlice, TSMValueType seriesType, uint32_t blockSize, uint64_t startTime,
                              uint64_t endTime, Fold fold) {
-    if (seriesType == TSMValueType::Float) {
-        auto blockResult = decodeBlock<double>(blockSlice, blockSize, startTime, endTime);
-        if (blockResult && !blockResult->timestamps.empty()) {
-            const auto& vals = blockResult->values;
-            fold(blockResult->timestamps, [&vals](size_t j) { return vals[j]; });
-        }
-    } else if (seriesType == TSMValueType::Integer) {
-        auto blockResult = decodeBlock<int64_t>(blockSlice, blockSize, startTime, endTime);
-        if (blockResult && !blockResult->timestamps.empty()) {
-            const auto& vals = blockResult->values;
-            fold(blockResult->timestamps, [&vals](size_t j) { return static_cast<double>(vals[j]); });
-        }
-    } else {
-        // Boolean
-        auto blockResult = decodeBlock<bool>(blockSlice, blockSize, startTime, endTime);
-        if (blockResult && !blockResult->timestamps.empty()) {
-            const auto& vals = blockResult->values;
-            fold(blockResult->timestamps, [&vals](size_t j) { return vals[j] ? 1.0 : 0.0; });
-        }
+    if (blockSize < BLOCK_HEADER_SIZE || blockSlice.remaining() < blockSize) {
+        return;
     }
+    const uint8_t* data = blockSlice.data + blockSlice.offset;
+    const uint8_t blockType = data[0];
+    if (static_cast<TSMValueType>(blockType) != seriesType) {
+        throw std::runtime_error("TSM block type mismatch: block contains type " + std::to_string(blockType) +
+                                 " but reader expects type " + std::to_string(static_cast<uint8_t>(seriesType)));
+    }
+    static thread_local std::vector<uint64_t> tsScratch;
+    static thread_local std::vector<double> valScratch;
+    auto hdr = parseHeaderAndDecodeTimestamps(data, blockSize, startTime, endTime, tsScratch);
+    if (!hdr || hdr->nTimestamps == 0) {
+        return;
+    }
+    valScratch.clear();
+    if (seriesType == TSMValueType::Float) {
+        CompressedSlice valuesSlice(data + hdr->valueOffset, hdr->valueByteSize);
+        FloatDecoder::decode(valuesSlice, hdr->nSkipped, hdr->nTimestamps, valScratch);
+    } else if (seriesType == TSMValueType::Integer) {
+        Slice valuesSlice(data + hdr->valueOffset, hdr->valueByteSize);
+        IntegerEncoder::decodeSigned(valuesSlice, hdr->totalInBlock, hdr->nSkipped, hdr->nTimestamps, valScratch);
+    } else {
+        Slice valuesSlice(data + hdr->valueOffset, hdr->valueByteSize);
+        BoolEncoderRLE::decodeToDouble(valuesSlice, hdr->nSkipped, hdr->nTimestamps, valScratch);
+    }
+    if (valScratch.size() > tsScratch.size()) {
+        valScratch.resize(tsScratch.size());
+    } else if (valScratch.size() < tsScratch.size()) {
+        throw timestar::BlockDecodeError("TSM block decode short: appended " + std::to_string(valScratch.size()) +
+                                         " values for " + std::to_string(tsScratch.size()) + " timestamps");
+    }
+    const auto& vals = valScratch;
+    fold(tsScratch, [&vals](size_t j) { return vals[j]; });
 }
 
 // Async flavour: per-block DMA read + decode via readSingleBlock.

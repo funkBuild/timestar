@@ -6,6 +6,7 @@ file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
     encoding/*.cpp
     query/*.cpp
     index/*.cpp
+    docstore/*.cpp
     http/*.cpp
     utils/*.cpp
     retention/*.cpp
@@ -60,6 +61,7 @@ target_include_directories(libtimestar PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/query
     ${CMAKE_CURRENT_SOURCE_DIR}/index
     ${CMAKE_CURRENT_SOURCE_DIR}/index/native
+    ${CMAKE_CURRENT_SOURCE_DIR}/docstore
     ${CMAKE_CURRENT_SOURCE_DIR}/http
     ${CMAKE_CURRENT_SOURCE_DIR}/cluster
     ${CMAKE_CURRENT_SOURCE_DIR}/utils

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,13 @@ public:
     // After calling finish(), the builder is consumed — call reset() to reuse.
     std::string finish();
 
+    // Finalize the block in-place and return a view into internal storage,
+    // preserving buffer_ capacity across reset() calls (eliminates per-block
+    // heap reallocations during MemTable flushes and compactions).
+    std::string_view finishView();
+
+    std::string_view lastKey() const noexcept { return lastKey_; }
+
     // Approximate current size of the block (for flush threshold decisions).
     size_t currentSize() const;
 
@@ -62,6 +70,8 @@ private:
 // with binary search support via restart points.
 class BlockReader {
 public:
+    BlockReader() = default;
+
     // Construct from raw (uncompressed) block data. The data must remain valid
     // for the lifetime of the reader and any iterators created from it.
     explicit BlockReader(std::string_view data);
@@ -83,18 +93,33 @@ public:
         void next();
 
         bool valid() const { return valid_; }
-        std::string_view key() const { return key_; }
+        // Another entry follows the current one in this block.
+        bool hasNext() const { return valid_ && offset_ < reader_->dataSize_; }
+        std::string_view key() const {
+            return useOverflowKey_ ? std::string_view(overflowKey_) : std::string_view(inlineKey_, inlineKeyLen_);
+        }
         std::string_view value() const { return value_; }
 
     private:
         friend class BlockReader;
         explicit Iterator(const BlockReader* reader);
 
+        static constexpr size_t kInlineKeyCap = 128;
+
         const BlockReader* reader_ = nullptr;
         bool valid_ = false;
-        size_t offset_ = 0;  // Current position in block data
-        std::string key_;    // Fully reconstructed key
+        bool useOverflowKey_ = false;
+        size_t offset_ = 0;        // Current position in block data
+        size_t inlineKeyLen_ = 0;  // Length when stored inline
+        char inlineKey_[kInlineKeyCap];
+        std::string overflowKey_;  // Fallback for keys > 128 bytes
         std::string_view value_;
+
+        size_t currentKeyLen() const noexcept { return useOverflowKey_ ? overflowKey_.size() : inlineKeyLen_; }
+        void clearKey() noexcept {
+            inlineKeyLen_ = 0;
+            useOverflowKey_ = false;
+        }
 
         // Decode the entry at the current offset, updating key_ and value_.
         // Returns false if the offset is past the data region.
@@ -106,6 +131,47 @@ public:
 
     Iterator newIterator() const;
 
+    // Zero-allocation, prefix-aware exact lookup. On hit, sets `outValue` to a
+    // view into the block's backing buffer and returns true.
+    bool findExact(std::string_view target, std::string_view& outValue) const;
+
+    // --- Regions: the entries from one restart point to the next ---
+    size_t restartCount() const { return restartCount_; }
+    // How many restart points have a key strictly below `bound`.
+    size_t restartsBelow(std::string_view bound) const;
+    // Calls fn(key, value) for each entry of region `index`, in order.
+    template <class Fn>
+    void forEachInRegion(size_t index, Fn&& fn) const {
+        const size_t end = index + 1 < restartCount_ ? decodeFixed32(restartsBase_ + (index + 1) * 4) : dataSize_;
+        Iterator it(this);
+        it.seekToRestartPoint(index);
+        while (it.valid()) {
+            fn(it.key(), it.value());
+            if (it.offset_ >= end) {
+                break;
+            }
+            it.next();
+        }
+    }
+
+    // Calls fn(key, value) for each entry of region `index`, stopping early when
+    // fn returns false (e.g., seekBefore stopping as soon as key >= bound).
+    template <class Fn>
+    void forEachInRegionUntil(size_t index, Fn&& fn) const {
+        const size_t end = index + 1 < restartCount_ ? decodeFixed32(restartsBase_ + (index + 1) * 4) : dataSize_;
+        Iterator it(this);
+        it.seekToRestartPoint(index);
+        while (it.valid()) {
+            if (!fn(it.key(), it.value())) {
+                break;
+            }
+            if (it.offset_ >= end) {
+                break;
+            }
+            it.next();
+        }
+    }
+
 private:
     std::string_view data_;               // Raw block bytes (entries region only)
     const char* restartsBase_ = nullptr;  // Pointer to restart offsets (read via decodeFixed32 to avoid alignment UB)
@@ -113,8 +179,23 @@ private:
     size_t dataSize_ = 0;  // Size of entries region (before restarts)
     bool valid_ = false;
 
-    static uint32_t decodeFixed32(const char* p);
-    static bool decodeVarint32(const char*& p, const char* limit, uint32_t& result);
+    static inline uint32_t decodeFixed32(const char* p) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+    static inline bool decodeVarint32(const char*& p, const char* limit, uint32_t& result) {
+        if (p < limit) [[likely]] {
+            const uint8_t b0 = static_cast<uint8_t>(*p);
+            if (b0 < 0x80) [[likely]] {
+                ++p;
+                result = b0;
+                return true;
+            }
+        }
+        return decodeVarint32Slow(p, limit, result);
+    }
+    static bool decodeVarint32Slow(const char*& p, const char* limit, uint32_t& result);
 };
 
 }  // namespace timestar::index

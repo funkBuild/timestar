@@ -4,6 +4,7 @@
 #include "block_cache.hpp"
 #include "bloom_filter.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -49,6 +50,15 @@ struct SSTableMetadata {
     uint64_t writeTimestamp = 0;  // Wall-clock nanoseconds when SSTable was created
 };
 
+// Which of two files holds the newer version of a key they share: the one at
+// the lower level, and within a level the one with the higher number. The
+// number alone does not say: a compaction's output is numbered when it is
+// written and holds data as old as its inputs, while newer versions may be
+// waiting in files above it.
+inline bool newerFile(const SSTableMetadata& a, const SSTableMetadata& b) {
+    return a.level != b.level ? a.level < b.level : a.fileNumber > b.fileNumber;
+}
+
 struct IndexEntry {
     std::string firstKey;  // First key in the data block
     uint64_t offset;       // File offset of the data block
@@ -70,9 +80,13 @@ public:
     // to stream accumulated data to disk when the buffer exceeds the threshold.
     void add(std::string_view key, std::string_view value);
 
-    // Stream-flush pending data to disk if the write buffer exceeds the threshold.
-    // Call periodically between add() calls to bound memory usage.
+    // Stream-flush pending data to disk if the write buffer exceeds the threshold,
+    // and let other tasks run. Call between add() calls whenever flushAdvised().
     seastar::future<> flushPending();
+    // True once enough has been added since the last flushPending() that the
+    // caller should call it again. Counted in input BYTES: compressing is what
+    // takes the time, and a thousand entries can be 50 KB or 250 MB.
+    bool flushAdvised() const { return bytesSinceFlush_ >= FLUSH_ADVISED_BYTES; }
 
     // Finalize the SSTable: flush remaining block, write bloom filter,
     // index block, and footer. Returns metadata about the written file.
@@ -82,6 +96,8 @@ public:
     seastar::future<> abort();
 
     size_t entryCount() const { return entryCount_; }
+    // Bytes of finished (compressed) data blocks so far.
+    uint64_t dataBytes() const { return fileOffset_; }
 
 private:
     SSTableWriter() = default;
@@ -99,6 +115,7 @@ private:
     uint64_t fileOffset_ = 0;   // Logical data offset (for index entries)
     uint64_t diskOffset_ = 0;   // Physical write position on disk
     size_t entryCount_ = 0;
+    size_t bytesSinceFlush_ = 0;  // input added since the last flushPending()
     int blockSize_;
     int compressionLevel_;
     std::string firstKey_;
@@ -111,6 +128,9 @@ private:
     bool fileOpen_ = false;
     size_t dmaAlign_ = 0;
     static constexpr size_t STREAM_FLUSH_THRESHOLD = 256 * 1024;
+    // A quarter megabyte compresses in about half a millisecond, the
+    // reactor's task quota.
+    static constexpr size_t FLUSH_ADVISED_BYTES = 256 * 1024;
 };
 
 // Move-only container for a raw (compressed) block read from disk.
@@ -145,7 +165,14 @@ public:
 
     // Open an existing SSTable file. Reads entire file into memory,
     // parses footer/index/bloom, but does NOT decompress data blocks.
-    static seastar::future<std::unique_ptr<SSTableReader>> open(std::string filename, BlockCache* cache = nullptr);
+    //
+    // blockReadSemaphore (optional) bounds concurrent cache-miss block reads.
+    // It belongs to whichever store opened this reader and must outlive it.
+    // It is per reader on purpose: it used to be one thread-local pointer for
+    // the whole shard, which a second store on the same shard would overwrite
+    // (and leave dangling once either store closed).
+    static seastar::future<std::unique_ptr<SSTableReader>> open(std::string filename, BlockCache* cache = nullptr,
+                                                                seastar::semaphore* blockReadSemaphore = nullptr);
 
     // Point lookup: returns the value for a key, or nullopt if not found.
     // Uses bloom filter to skip unnecessary block reads.
@@ -156,16 +183,47 @@ public:
     // callers checking many SSTables for the same key hash it once.
     seastar::future<std::optional<std::string>> get(std::string_view key, uint64_t keyHash);
 
+    // Synchronous cache-hit fast path for get(). Returns true when resolved
+    // without I/O (either definite miss via range/bloom/block-search, or hit
+    // stored in `out`). Returns false on a block cache miss, placing the target
+    // block index in `missBlockIndex` so the caller can invoke getFromBlockSlow().
+    bool tryGetCached(std::string_view key, uint64_t keyHash, std::optional<std::string>& out,
+                      size_t& missBlockIndex) const;
+    // Zero-copy variant returning a string_view into the cached block buffer.
+    // Valid until the next cache mutation or suspension.
+    bool tryGetCachedView(std::string_view key, uint64_t keyHash, std::string_view& out, bool& found,
+                          size_t& missBlockIndex) const;
+    seastar::future<std::optional<std::string>> getFromBlockSlow(std::string_view key, size_t blockIndex);
+
     // Range iteration.
     class Iterator {
     public:
         seastar::future<> seek(std::string_view target);
         seastar::future<> seekToFirst();
         seastar::future<> next();
+        // Synchronous cache-hit variants. Return true when resolved from
+        // BlockCache (or EOF), false without side effects on a cache miss.
+        bool trySeek(std::string_view target);
+        bool trySeekToFirst();
+        bool tryNextCached();
+        // next() without a coroutine, for the nine hundred and ninety-odd
+        // steps in a thousand that stay inside the current block. False means
+        // nothing was done: the next entry is in another block, call next().
+        bool tryNext() {
+            if (!valid_) {
+                return true;
+            }
+            if (!blockIter_.hasNext()) {
+                return false;
+            }
+            blockIter_.next();
+            updateFromBlockIter();
+            return true;
+        }
 
         bool valid() const { return valid_; }
-        std::string_view key() const { return key_; }
-        std::string_view value() const { return value_; }
+        std::string_view key() const { return blockIter_.key(); }
+        std::string_view value() const { return blockIter_.value(); }
 
     public:
         explicit Iterator(SSTableReader* reader);
@@ -175,16 +233,86 @@ public:
         bool valid_ = false;
         size_t blockIndex_ = 0;                                   // Current index entry
         seastar::lw_shared_ptr<const std::string> blockDataPtr_;  // Keeps decompressed data alive
-        std::unique_ptr<BlockReader> blockReader_;
+        BlockReader blockReader_;
         BlockReader::Iterator blockIter_;
-        std::string key_;
-        std::string_view value_;
 
+        bool tryLoadBlockCached(size_t idx);
         seastar::future<> loadBlock(size_t idx);
-        void updateFromBlockIter();
+        seastar::future<> loadBlockSlow(size_t idx);
+        seastar::future<> seekSlow(std::string_view target, size_t lo);
+        seastar::future<> loadNextBlockFirstSlow(size_t idx);
+        seastar::future<> seekToFirstSlow();
+        seastar::future<> nextSlow();
+        void updateFromBlockIter() { valid_ = blockIter_.valid(); }
     };
 
     std::unique_ptr<Iterator> newIterator();
+
+    // Descending iteration. Entries are prefix-compressed against their
+    // predecessors and can only be decoded forwards, but every sixteenth one
+    // (a restart point) holds its full key: the entries from one restart point
+    // to the next are decoded into a vector and walked from its end, then
+    // those of the restart point before.
+    class ReverseIterator {
+    public:
+        explicit ReverseIterator(SSTableReader* reader);
+
+        // Position at the last key strictly below `bound` (the last key of the
+        // file when `bound` is empty).
+        seastar::future<> seekBefore(std::string_view bound);
+        bool trySeekBefore(std::string_view bound);
+        seastar::future<> prev();
+        // Synchronous reverse step when the previous entry is in this block or
+        // in an earlier cached block. Returns false only on a block-cache miss
+        // requiring async I/O via prev().
+        bool tryPrev();
+
+        bool valid() const { return valid_; }
+        std::string_view key() const {
+            const RegionEntry& e = entryAt(pos_ - 1);
+            return std::string_view(keyArena_.data() + e.keyOff, e.keyLen);
+        }
+        std::string_view value() const { return entryAt(pos_ - 1).value; }
+
+    private:
+        struct RegionEntry {
+            uint32_t keyOff = 0;
+            uint32_t keyLen = 0;
+            std::string_view value;
+        };
+        static constexpr size_t kInlineEntries = 16;
+
+        const RegionEntry& entryAt(size_t i) const {
+            return i < kInlineEntries ? inlineEntries_[i] : overflowEntries_[i - kInlineEntries];
+        }
+
+        // Synchronous cache-hit block load. Returns true on cache hit.
+        bool tryLoadBlockCached(size_t idx);
+        // Makes `idx` the current block, positioned after its last region.
+        seastar::future<> loadBlock(size_t idx);
+        seastar::future<> loadBlockSlow(size_t idx);
+        seastar::future<> seekBeforeSlow(std::string_view bound, size_t blockIdx);
+        // Steps to the region before the current one, crossing into earlier
+        // blocks as needed, until one has entries. False at the start of the file.
+        seastar::future<bool> previousRegion();
+        seastar::future<bool> previousRegionSlow();
+        void decodeRegion(size_t region, std::string_view bound = {});
+
+        SSTableReader* reader_;
+        bool valid_ = false;
+        size_t blockIndex_ = 0;
+        seastar::lw_shared_ptr<const std::string> blockDataPtr_;  // keeps the values alive
+        BlockReader blockReader_;
+        size_t region_ = 0;  // entries hold regions [region_, ...)
+        // Packed flat key arena + inline entry slots eliminate up to 16
+        // per-entry heap strings and vector growth reallocs per region decode.
+        std::string keyArena_;
+        std::array<RegionEntry, kInlineEntries> inlineEntries_{};
+        std::vector<RegionEntry> overflowEntries_;
+        size_t pos_ = 0;  // current entry is entryAt(pos_ - 1)
+    };
+
+    std::unique_ptr<ReverseIterator> newReverseIterator();
 
     const SSTableMetadata& metadata() const { return metadata_; }
     const std::string& filename() const { return filename_; }
@@ -199,11 +327,6 @@ public:
 
     size_t blockCount() const { return index_.size(); }
     uint64_t cacheId() const { return cacheId_; }
-
-    // Concurrency semaphore: limits concurrent cache-miss block reads per shard.
-    // Set by NativeIndex::open() — pointer is per-shard (thread-local in Seastar).
-    static thread_local seastar::semaphore* blockReadSemaphore_;
-    static void setBlockReadSemaphore(seastar::semaphore* sem);
 
 private:
     SSTableReader() = default;
@@ -224,10 +347,11 @@ private:
     void buildSummary();
 
     // Get decompressed block data, checking cache first.
-    // On cache hit, returns the cached shared_ptr (zero-copy).
+    // On cache hit, returns the cached shared_ptr (zero-copy, no coroutine frame).
     // On cache miss, reads and decompresses from disk asynchronously,
     // wraps in a shared_ptr, caches it, and returns it.
     seastar::future<seastar::lw_shared_ptr<const std::string>> getDecompressedBlock(size_t idx);
+    seastar::future<seastar::lw_shared_ptr<const std::string>> getDecompressedBlockSlow(size_t idx);
 
     std::string filename_;
     SSTableMetadata metadata_;
@@ -256,6 +380,9 @@ private:
     // Step 2: Block cache (optional, shared across SSTables on this shard)
     BlockCache* blockCache_ = nullptr;
     uint64_t cacheId_ = 0;
+
+    // Limits concurrent cache-miss block reads (DMA I/O) for the owning store.
+    seastar::semaphore* blockReadSemaphore_ = nullptr;
 };
 
 }  // namespace timestar::index

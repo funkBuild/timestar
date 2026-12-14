@@ -2,6 +2,7 @@
 
 #include "../utils/json_escape.hpp"
 #include "content_negotiation.hpp"
+#include "docstore_http.hpp"
 #include "engine.hpp"
 #include "expression_evaluator.hpp"
 #include "expression_parser.hpp"
@@ -442,18 +443,8 @@ StreamingBatch HttpStreamHandler::applyFormulaToBatch(const StreamingBatch& batc
 // seastar/src/http/common.cc (http_chunked_data_sink_impl) — the memcpy reads
 // below are layout mirrors, not aliasing casts.
 static seastar::output_stream<char>* extractConnectionStream(const seastar::output_stream<char>& bodyStream) noexcept {
-    static_assert(sizeof(seastar::data_sink) == sizeof(void*),
-                  "seastar::data_sink layout changed; re-verify extractConnectionStream()");
-    // First pointer-sized field of the body stream: data_sink::_dsi (the impl).
-    void* implPtr = nullptr;
-    std::memcpy(&implPtr, static_cast<const void*>(&bodyStream), sizeof(void*));
-    if (implPtr == nullptr) {
-        return nullptr;
-    }
-    // http_chunked_data_sink_impl layout: [vptr][output_stream<char>& _out]
-    seastar::output_stream<char>* connectionStream = nullptr;
-    std::memcpy(&connectionStream, static_cast<const char*>(implPtr) + sizeof(void*), sizeof(void*));
-    return connectionStream;
+    // One implementation, shared with the document-store change feed.
+    return timestar::http::sseConnectionStream(bodyStream);
 }
 
 // Flush an SSE event all the way to the socket: first the chunked body stream
@@ -476,15 +467,7 @@ static seastar::output_stream<char>* extractConnectionStream(const seastar::outp
 // matters there, and heartbeats own disconnect detection).
 static seastar::future<> flushToSocket(seastar::output_stream<char>& body, seastar::output_stream<char>* conn,
                                        bool probeConnection = false) {
-    co_await body.flush();
-    if (conn == nullptr) {
-        co_return;
-    }
-    co_await conn->flush();
-    if (probeConnection) {
-        co_await seastar::sleep(std::chrono::milliseconds(10));
-        co_await conn->flush();
-    }
+    return timestar::http::sseFlushToSocket(body, conn, probeConnection);
 }
 
 // --- Route registration ---

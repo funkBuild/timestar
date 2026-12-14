@@ -16,6 +16,15 @@ namespace simd {
 // `out` has space for `count` doubles.
 void alpReconstruct(const int64_t* encoded, size_t count, double frac_val, double fact_val, double* out);
 
+// SIMD-accelerated ALP_RD decode reconstruction: combines pre-shifted dictionary
+// entries `shifted_dict[static_cast<uint8_t>(left_idx[i])]` with
+// `(right[i] & right_mask)` and stores bit-cast doubles to `out`.
+// `shifted_dict` must have at least 8 readable uint64_t slots (padded with 0).
+// Returns false if any `static_cast<uint8_t>(left_idx[i]) >= dict_size` (caller
+// should throw the range error or handle exceptions).
+bool alpRdReconstruct(const int64_t* left_idx, const uint64_t* right, size_t count, const uint64_t* shifted_dict,
+                      uint8_t dict_size, uint64_t right_mask, double* out);
+
 // True when the dynamic-dispatch target has native i64<->f64 conversions
 // (AVX-512 DQ / Highway AVX3). The scale kernel below must only be used when
 // this returns true; emulated conversions on lesser ISAs are slower than the

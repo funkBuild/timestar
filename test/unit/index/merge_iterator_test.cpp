@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/future.hh>
+#include <seastar/util/later.hh>
 
 #include <format>
 #include <memory>
@@ -185,4 +187,66 @@ TEST(MergeIteratorTest, ThreeSourcesMerge) {
         merger.next().get();
     }
     EXPECT_EQ(count, 30);
+}
+
+// A source whose seek does not complete until the test says so, so the merge
+// is resumed by the scheduler and other fibers can run before its caller.
+namespace {
+class GatedSource : public IteratorSource {
+public:
+    GatedSource(seastar::promise<>& gate, int priority) : gate_(gate), priority_(priority) {}
+    seastar::future<> seek(std::string_view) override { return seekToFirst(); }
+    seastar::future<> seekToFirst() override {
+        co_await gate_.get_future();
+        valid_ = true;
+    }
+    seastar::future<> next() override {
+        valid_ = false;
+        co_return;
+    }
+    bool valid() const override { return valid_; }
+    std::string_view key() const override { return "zzz"; }
+    std::string_view value() const override { return "old"; }
+    bool isTombstone() const override { return false; }
+    int priority() const override { return priority_; }
+
+private:
+    seastar::promise<>& gate_;
+    int priority_;
+    bool valid_ = false;
+};
+
+// As MemTableSource, but declaring what the store's memtable source declares.
+class ChangingMemTableSource : public MemTableSource {
+public:
+    using MemTableSource::MemTableSource;
+    bool valueMayChange() const override { return true; }
+};
+}  // namespace
+
+// A merged scan selects a memtable value, and before its caller looks at it a
+// write replaces that key. The caller must see a whole value, not a view of
+// storage that has since been rewritten.
+SEASTAR_TEST(MergeIteratorTest, AMemtableValueSurvivesAConcurrentOverwrite) {
+    MemTable mt;
+    const std::string before(600, 'a');
+    mt.put("key", before);
+
+    seastar::promise<> gate;
+    std::vector<std::unique_ptr<IteratorSource>> sources;
+    sources.push_back(std::make_unique<ChangingMemTableSource>(mt, 0));
+    sources.push_back(std::make_unique<GatedSource>(gate, 1));
+    MergeIterator merger(std::move(sources));
+
+    auto seeking = merger.seekToFirst();  // waits on the gate
+    gate.set_value();                      // queues the merge's continuation...
+    // ...and this write behind it, ahead of this test's own continuation.
+    auto writer = seastar::yield().then([&mt] { mt.put("key", "short"); });
+    co_await std::move(seeking);
+    co_await std::move(writer);
+
+    EXPECT_TRUE(merger.valid());
+    EXPECT_EQ(merger.key(), "key");
+    const std::string seen(merger.value());
+    EXPECT_TRUE(seen == before || seen == "short") << "a torn value of " << seen.size() << " bytes";
 }

@@ -70,7 +70,10 @@ TEST_F(SSTableDecompressSafetyTest, SourceInspection_SizeLimitIs64MB) {
 TEST_F(SSTableDecompressSafetyTest, SourceInspection_SizeLimitCheckedBeforeAllocation) {
     // The MAX_BLOCK_SIZE check must appear BEFORE the string allocation
     auto limitPos = sourceCode.find("MAX_BLOCK_SIZE");
-    auto allocPos = sourceCode.find("std::string result(uncompressedSize");
+    auto allocPos = sourceCode.find("result.resize_and_overwrite(uncompressedSize");
+    if (allocPos == std::string::npos) {
+        allocPos = sourceCode.find("std::string result(uncompressedSize");
+    }
 
     ASSERT_NE(limitPos, std::string::npos);
     ASSERT_NE(allocPos, std::string::npos);

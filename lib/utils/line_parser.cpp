@@ -1,5 +1,6 @@
 #include "line_parser.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 // Inverse of timestar::buildSeriesKey (lib/utils/series_key.hpp).
@@ -20,9 +21,15 @@
 // Remove one level of backslash-escaping: "\\X" -> "X".  A trailing lone '\\' is
 // kept as-is (defensive; buildSeriesKey never emits one).
 static std::string unescapeComponent(std::string_view s) {
+    const void* slash = s.empty() ? nullptr : std::memchr(s.data(), '\\', s.size());
+    if (!slash) [[likely]] {
+        return std::string(s);
+    }
     std::string out;
     out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
+    const size_t firstSlash = static_cast<size_t>(static_cast<const char*>(slash) - s.data());
+    out.append(s.data(), firstSlash);
+    for (size_t i = firstSlash; i < s.size(); ++i) {
         if (s[i] == '\\' && i + 1 < s.size()) {
             out += s[++i];
         } else {

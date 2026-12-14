@@ -203,6 +203,7 @@ seastar::future<> Manifest::appendFrame(const std::string& frame) {
 }
 
 seastar::future<> Manifest::addFile(const SSTableMetadata& info) {
+    const auto units = co_await seastar::get_units(*changes_, 1);
     std::string record = serializeAddFile(info);
     std::string frame;
     appendRecordFrame(frame, record);
@@ -218,6 +219,7 @@ seastar::future<> Manifest::addFile(const SSTableMetadata& info) {
 seastar::future<> Manifest::removeFiles(const std::vector<uint64_t>& fileNumbers) {
     if (fileNumbers.empty())
         co_return;
+    const auto units = co_await seastar::get_units(*changes_, 1);
 
     // Batch all removal records into a single write+fsync
     std::string batchFrame;
@@ -237,17 +239,16 @@ seastar::future<> Manifest::removeFiles(const std::vector<uint64_t>& fileNumbers
     files_.erase(it, files_.end());
 }
 
-seastar::future<> Manifest::atomicReplaceFiles(const SSTableMetadata& newFile,
-                                               const std::vector<uint64_t>& removeFileNums) {
-    // Build a single buffer containing the AddFile record followed by all
+seastar::future<> Manifest::atomicReplaceFiles(std::vector<SSTableMetadata> newFiles,
+                                               std::vector<uint64_t> removeFileNums) {
+    const auto units = co_await seastar::get_units(*changes_, 1);
+    // Build a single buffer containing the AddFile records followed by all
     // RemoveFile records. One write+fsync ensures crash atomicity: either
     // all records are persisted or none are.
     std::string combinedFrame;
-
-    // AddFile record
-    appendRecordFrame(combinedFrame, serializeAddFile(newFile));
-
-    // RemoveFile records
+    for (const auto& file : newFiles) {
+        appendRecordFrame(combinedFrame, serializeAddFile(file));
+    }
     for (uint64_t fn : removeFileNums) {
         appendRecordFrame(combinedFrame, serializeRemoveFile(fn));
     }
@@ -256,20 +257,18 @@ seastar::future<> Manifest::atomicReplaceFiles(const SSTableMetadata& newFile,
     co_await appendFrame(combinedFrame);
 
     // Update in-memory state AFTER successful persist
-    files_.push_back(newFile);
-    if (newFile.fileNumber >= nextFileNumber_) {
-        nextFileNumber_ = newFile.fileNumber + 1;
+    const std::unordered_set<uint64_t> toRemove(removeFileNums.begin(), removeFileNums.end());
+    std::erase_if(files_, [&toRemove](const SSTableMetadata& f) { return toRemove.contains(f.fileNumber); });
+    for (auto& file : newFiles) {
+        if (file.fileNumber >= nextFileNumber_) {
+            nextFileNumber_ = file.fileNumber + 1;
+        }
+        files_.push_back(std::move(file));
     }
-
-    std::unordered_set<uint64_t> toRemove(removeFileNums.begin(), removeFileNums.end());
-    auto newFn = newFile.fileNumber;
-    auto it = std::remove_if(files_.begin(), files_.end(), [&toRemove, newFn](const SSTableMetadata& f) {
-        return f.fileNumber != newFn && toRemove.contains(f.fileNumber);
-    });
-    files_.erase(it, files_.end());
 }
 
 seastar::future<> Manifest::writeSnapshot() {
+    const auto units = co_await seastar::get_units(*changes_, 1);
     auto snapshot = serializeSnapshot();
     // Snapshot files are always written in the v2 CRC-framed format:
     // [magic][version] header followed by the CRC-framed snapshot record.

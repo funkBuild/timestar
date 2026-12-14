@@ -10,6 +10,7 @@
 #include "index_wal.hpp"
 #include "local_id_map.hpp"
 #include "lru_cache.hpp"
+#include "lsm_store.hpp"
 #include "manifest.hpp"
 #include "memtable.hpp"
 #include "merge_iterator.hpp"
@@ -319,90 +320,47 @@ private:
     std::string indexPath_;
 
     // --- LSM storage ---
-    // shared_ptr: kvPrefixScan sources co-own the memtables so a background
-    // flush completing (immutableMemtable_.reset()) or a concurrent swap can't
-    // destroy the map under a suspended scan.
-    std::shared_ptr<MemTable> memtable_;
-    std::shared_ptr<MemTable> immutableMemtable_;  // Being flushed to SSTable in background
-    // Retained through SST/manifest/unlink failures; never replace this pair
-    // until its WAL has been durably retired.
-    std::optional<std::string> immutableWalPath_;
-    bool rotationPending_ = false;
-    // An append can fail after buffering its record, or application can fail
-    // after only some map allocations. Replay this batch before later writes.
-    std::optional<IndexWriteBatch> pendingWrite_;
-
-    // shared_future: multiple coroutines may wait on the same in-flight flush
-    // (a plain future is single-consumer — the second waiter hit a moved-from
-    // future). Guarded by flushMutex_ for the swap/rotate/schedule region.
-    std::optional<seastar::shared_future<>> flushFuture_;
-
-    // Serializes the check→swap→rotate→schedule region of maybeFlushMemTable/
-    // flushMemTable. Two coroutines crossing the threshold concurrently would
-    // both swap memtable_ into immutableMemtable_, destroying unflushed data
-    // and double-rotating the WAL.
-    seastar::semaphore flushMutex_{1};
+    // The sorted, durable KV engine (memtables, WAL, SSTables, manifest,
+    // compaction, block cache). It is its own class so that other stores can
+    // run their own, fully separate instance on the same shard; everything
+    // below this line is what the INDEX keeps on top of it.
+    LsmStore store_;
     // Schema blob read-modify-write transactions, including broadcasts.
     // Already-indexed writes retain their lock-free cache fast path.
     seastar::semaphore schemaMutex_{1};
 
     // Periodic WAL durability sync: append() only buffers, so without this an
     // acknowledged index write could sit in user-space memory indefinitely.
-    // The timer bounds the loss window to ~one interval; the gate drains any
-    // in-flight sync before close(). ~100ms trades one 4KB DMA write + fsync
-    // per interval (only when dirty) for crash durability.
+    // ~100ms trades one 4KB DMA write + fsync per interval (only when dirty)
+    // for crash durability.
     static constexpr std::chrono::milliseconds kWalSyncInterval{100};
-    seastar::timer<> walSyncTimer_;
-    seastar::gate walSyncGate_;
-    std::unique_ptr<IndexWAL> wal_;
-    std::unique_ptr<Manifest> manifest_;
-    std::unique_ptr<CompactionEngine> compaction_;
-    // Step 4: Map-keyed SSTable readers for incremental refresh.
-    // shared_ptr for lifetime safety across co_await in kvGet/kvExists/kvPrefixScan.
-    std::map<uint64_t, std::shared_ptr<SSTableReader>> sstableReaders_;
-    // Readers removed from sstableReaders_ that in-flight scans may still hold
-    // (snapshotting the shared_ptr protects the object, but an eager close()
-    // would pull the fd out from under a suspended scan). They are close()d
-    // only once the last external reference is gone — drained on each
-    // refreshSSTables() and force-drained in close().
-    std::vector<std::shared_ptr<SSTableReader>> pendingCloseReaders_;
-    seastar::future<> drainPendingCloseReaders(bool force);
-    // Step 2: Shared block cache for decompressed SSTable data blocks
-    BlockCache blockCache_;
-    // Concurrency limiter for SSTable cache-miss block reads (DMA I/O).
-    seastar::semaphore blockReadSemaphore_{16};
 
-    // --- Low-level KV operations ---
-    // kvGet checks MemTable (sync) then SSTables (async DMA on cache miss).
-    seastar::future<std::optional<std::string>> kvGet(std::string_view key);
-    // Step 8: Existence check without copying the value.
-    seastar::future<bool> kvExists(std::string_view key);
-    seastar::future<> kvPut(const std::string& key, const std::string& value);
-    seastar::future<> kvDelete(const std::string& key);
-    seastar::future<> kvWriteBatch(const IndexWriteBatch& batch);
-    seastar::future<> appendAndApplyBatch(const IndexWriteBatch& batch);  // flushMutex_ held
-    seastar::future<> recoverWriteState();                                // flushMutex_ held
+    // --- Low-level KV operations (thin forwards to store_) ---
+    seastar::future<std::optional<std::string>> kvGet(std::string_view key) { return store_.get(key); }
+    seastar::future<bool> kvExists(std::string_view key) { return store_.exists(key); }
+    seastar::future<> kvPut(const std::string& key, const std::string& value) { return store_.put(key, value); }
+    seastar::future<> kvDelete(const std::string& key) { return store_.remove(key); }
+    seastar::future<> kvWriteBatch(const IndexWriteBatch& batch) { return store_.writeBatch(batch); }
+    // Both require the store's flush mutex to be held.
+    seastar::future<> appendAndApplyBatch(const IndexWriteBatch& batch) { return store_.appendAndApplyLocked(batch); }
+    seastar::future<> recoverWriteState() {
+        postingsWatermarkKnown_ = false;
+        postingsWatermarkCached_.reset();
+        return store_.recoverWriteStateLocked();
+    }
 
     // Prefix scan: iterate all keys with the given prefix, calling fn for each.
     // fn receives (key, value) and returns true to continue, false to stop.
-    // Async — SSTable block reads may require DMA I/O on cache miss.
-    using ScanCallback = std::function<bool(std::string_view key, std::string_view value)>;
-    seastar::future<> kvPrefixScan(const std::string& prefix, ScanCallback fn);
+    using ScanCallback = LsmStore::ScanCallback;
+    seastar::future<> kvPrefixScan(const std::string& prefix, ScanCallback fn) {
+        return store_.prefixScan(prefix, std::move(fn));
+    }
 
-    // Non-blocking memtable flush (double-buffered).
-    // maybeFlushMemTable swaps the active memtable to immutable and returns immediately.
-    // The actual SSTable write happens asynchronously. If a second flush triggers
-    // while the first is still in progress, we wait for it.
-    seastar::future<> maybeFlushMemTable();
-    seastar::future<> flushMemTable();
-    seastar::future<> doFlushImmutableMemTable();  // Background flush work
-    seastar::future<> beginMemtableFlush();        // flushMutex_ held; rotate before swapping
-    seastar::future<> finishImmutableFlush();      // sole owner or flushMutex_ held after waiting
-    seastar::future<> waitForFlush();              // flushMutex_ held; retries a failed flush
-
-    // Step 4: Incremental SSTable refresh — only opens new files and closes removed ones.
-    seastar::future<> refreshSSTables();
-    std::string sstFilename(uint64_t fileNumber);
+    // Blocking flush of the index memtable (dirty caches are staged first by
+    // the pre-flush hook registered in open()).
+    seastar::future<> flushMemTable() { return store_.flushMemTable(); }
+    // Runs under the store's flush mutex right before a memtable freezes.
+    seastar::future<> stageDirtyCachesBeforeFlush();
 
     // --- Application-level caches ---
     // Divided by shard count, like blockCache_/seriesMetadataCache_/discoveryCache_
@@ -502,7 +460,14 @@ private:
     // back — without that, a full disk leaves the new membership in RAM marked
     // clean: never rewritten, evictable back to the stale persisted value, and
     // invisible to queries with no crash and no error anyone sees.
-    void flushDirtyBitmaps(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys = nullptr);
+    void flushDirtyBitmaps(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys = nullptr,
+                           std::optional<uint32_t>* outWatermark = nullptr);
+    bool postingsWatermarkKnown_ = false;
+    std::optional<uint32_t> postingsWatermarkCached_;
+    seastar::future<SeriesId128> getOrCreateSeriesIdCold(SeriesId128 seriesId, const std::string& measurement,
+                                                         const std::map<std::string, std::string>& tags,
+                                                         const std::string& field);
+    seastar::future<std::optional<SeriesMetadata>> getSeriesMetadataCold(SeriesId128 seriesId);
     // Migration: build LocalIdMap + bitmaps from existing TAG_INDEX data on first open.
     seastar::future<> migrateToLocalIds(IndexWriteBatch& batch);
     // Build a bitmap cache key: "measurement\0tagKey\0tagValue"
@@ -525,6 +490,7 @@ private:
     void trimMeasurementBloomCache();
 
     seastar::future<> updateHLL(const std::string& measurement, uint32_t localId);
+    seastar::future<> updateHLLCold(std::string key, std::string measurement, uint32_t localId);
     // Per-tag-value cardinality sketch. Maintained ONLY once the tag value's
     // exact bitmap reaches kTagHllMinCardinality: each sketch is 16 KB, so one
     // per distinct value is ruinous for a high-cardinality tag, and below the
@@ -538,6 +504,8 @@ private:
     // this call before mutating the key buffer.
     seastar::future<> updateTagHLL(const std::string& measurement, const std::string& tagKey,
                                    const std::string& tagValue, uint32_t localId, const std::string& seedBitmapKey);
+    seastar::future<> updateTagHLLCold(std::string key, std::string measurement, std::string tagKey,
+                                       std::string tagValue, uint32_t localId, std::string seedBitmapKey);
     void flushDirtyHLLs(IndexWriteBatch& batch, std::vector<std::string>* flushedKeys = nullptr);
     seastar::future<> flushDirtyMeasurementBlooms(IndexWriteBatch& batch,
                                                   std::unordered_set<std::string>* flushedMeasurements = nullptr);

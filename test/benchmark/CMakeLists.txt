@@ -66,5 +66,46 @@ add_custom_target(run-batch-read-bench
     COMMENT "Running TSM batch read performance benchmark"
 )
 
+# --- Document store ---
+#
+# Not registered with ctest: it loads a production-shaped dataset and takes
+# about a minute. Run it directly: ./test/benchmark/docstore_benchmark -c 1
+add_executable(docstore_benchmark docstore_benchmark.cpp)
+target_link_libraries(docstore_benchmark PRIVATE libtimestar libtimestar_proto_conv Seastar::seastar)
+target_compile_options(docstore_benchmark PRIVATE -O3 ${TIMESTAR_BENCH_ARCH_FLAGS})
+add_custom_target(run-docstore-bench
+    COMMAND docstore_benchmark -c 1
+    DEPENDS docstore_benchmark
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    COMMENT "Running document store benchmark"
+)
+
+# Table store through the DynamoDB protocol front-end. Not registered with
+# ctest either: ./test/benchmark/table_benchmark -c 1
+add_executable(table_benchmark table_benchmark.cpp)
+# It links an HTTP handler, so both halves of the libtimestar <-> proto_conv
+# cycle are needed (see timestar_docstore_test).
+target_link_libraries(table_benchmark PRIVATE
+    "$<LINK_GROUP:RESCAN,libtimestar,libtimestar_proto_conv>" timestar_proto Seastar::seastar)
+target_compile_options(table_benchmark PRIVATE -O3 ${TIMESTAR_BENCH_ARCH_FLAGS})
+
+# One LSM store filled past every level: job sizes and write amplification.
+# Writes gigabytes, so not registered with ctest.
+add_executable(lsm_fill_benchmark lsm_fill_benchmark.cpp)
+target_link_libraries(lsm_fill_benchmark PRIVATE
+    "$<LINK_GROUP:RESCAN,libtimestar,libtimestar_proto_conv>" timestar_proto Seastar::seastar)
+target_compile_options(lsm_fill_benchmark PRIVATE -O3 ${TIMESTAR_BENCH_ARCH_FLAGS})
+
+# Load generator for the DynamoDB protocol endpoint over real sockets: plain
+# POSIX threads, no Seastar. It needs a running server, so it is not a test:
+#   ./test/benchmark/dynamodb_http_load --port 8086 --workload mix
+find_package(Threads REQUIRED)
+add_executable(dynamodb_http_load dynamodb_http_load.cpp)
+target_link_libraries(dynamodb_http_load PRIVATE Threads::Threads)
+target_compile_options(dynamodb_http_load PRIVATE -O2)
+
+# Codec stages in isolation (parse, write, verify, match): no reactor, no storage.
+timestar_add_benchmark(docstore_codec_benchmark docstore_codec_benchmark.cpp)
+
 # --- Comparison benchmarks ---
 

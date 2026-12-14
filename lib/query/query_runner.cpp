@@ -1410,11 +1410,32 @@ seastar::future<std::optional<timestar::PushdownResult>> QueryRunner::queryTsmAg
     // Default path: all aggregation methods other than LATEST/FIRST — read all blocks.
     // Pass per-shard I/O semaphore to bound concurrent DMA reads across all
     // series being queried on this shard (prevents reactor stalls at scale).
+    // Sort candidate files by ascending minBlockTime and overlap DMA reads
+    // across files when multiple TSM files match (bounded by ioSem).
     seastar::semaphore* ioSem = &fileManager->queryIoSem;
-    if (overlapRuns.empty()) {
-        for (auto& ref : filesWithData) {
-            co_await ref.file->aggregateSeries(seriesId, startTime, tsmEndTime, aggregator, ioSem);
+    if (filesWithData.size() > 1) {
+        std::sort(filesWithData.begin(), filesWithData.end(),
+                  [](const FileRef& a, const FileRef& b) { return a.minBlockTime < b.minBlockTime; });
+    }
+    auto aggregateFilesInRange = [&](uint64_t lo, uint64_t hi) -> seastar::future<> {
+        if (filesWithData.size() <= 1) {
+            for (auto& ref : filesWithData) {
+                if (ref.maxBlockTime >= lo && ref.minBlockTime <= hi) {
+                    co_await ref.file->aggregateSeries(seriesId, lo, hi, aggregator, ioSem);
+                }
+            }
+            co_return;
         }
+        co_await seastar::parallel_for_each(filesWithData, [&](FileRef& ref) -> seastar::future<> {
+            if (ref.maxBlockTime < lo || ref.minBlockTime > hi) {
+                return seastar::make_ready_future<>();
+            }
+            return ref.file->aggregateSeries(seriesId, lo, hi, aggregator, ioSem).discard_result();
+        });
+    };
+
+    if (overlapRuns.empty()) {
+        co_await aggregateFilesInRange(startTime, tsmEndTime);
     } else {
         // Push down the gaps BETWEEN overlap runs, and dedup-merge the runs
         // themselves. Ranges are inclusive on both ends (overlappingBlockRange
@@ -1425,9 +1446,7 @@ seastar::future<std::optional<timestar::PushdownResult>> QueryRunner::queryTsmAg
         for (const auto& [runLo, runHi] : overlapRuns) {
             if (runLo > cursor) {
                 const uint64_t gapHi = runLo - 1;
-                for (auto& ref : filesWithData) {
-                    co_await ref.file->aggregateSeries(seriesId, cursor, gapHi, aggregator, ioSem);
-                }
+                co_await aggregateFilesInRange(cursor, gapHi);
             }
 
             // Dedup-merge just this run. queryTsm applies last-write-wins across
@@ -1451,9 +1470,7 @@ seastar::future<std::optional<timestar::PushdownResult>> QueryRunner::queryTsmAg
             }
         }
         if (cursor <= tsmEndTime) {
-            for (auto& ref : filesWithData) {
-                co_await ref.file->aggregateSeries(seriesId, cursor, tsmEndTime, aggregator, ioSem);
-            }
+            co_await aggregateFilesInRange(cursor, tsmEndTime);
         }
     }
 

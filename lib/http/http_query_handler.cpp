@@ -736,31 +736,41 @@ seastar::future<> HttpQueryHandler::finalizeSingleShardPartials(std::vector<Part
         std::vector<double> values;
 
         if (!partial.bucketStates.empty()) {
-            // Bucketed: extract values directly into a sortable structure.
-            // Use vector<pair<ts,value>> — avoids the indirection through state pointers
-            // and getValue() is called during extraction, not during the sort.
-            size_t n = partial.bucketStates.size();
-            std::vector<std::pair<uint64_t, double>> tvPairs;
-            tvPairs.reserve(n);
-            for (auto& [ts, state] : partial.bucketStates) {
-                tvPairs.emplace_back(ts, state.getValue(method));
-                if (++pointsSinceYield >= kYieldChunkPoints) {
-                    pointsSinceYield = 0;
-                    co_await seastar::coroutine::maybe_yield();
-                }
-            }
-            if (!partial.bucketStates.sortedByKey()) {
-                std::sort(tvPairs.begin(), tvPairs.end());
-            }
+            const size_t n = partial.bucketStates.size();
             timestamps.reserve(n);
             values.reserve(n);
-            for (auto& [ts, val] : tvPairs) {
-                timestamps.push_back(ts);
-                values.push_back(val);
-                if (++pointsSinceYield >= kYieldChunkPoints) {
-                    pointsSinceYield = 0;
-                    co_await seastar::coroutine::maybe_yield();
+            const bool needsRaw = (method == AggregationMethod::MEDIAN || method == AggregationMethod::EXACT_MEDIAN);
+            if (partial.bucketStates.sortedByKey()) {
+                for (auto& [ts, state] : partial.bucketStates) {
+                    timestamps.push_back(ts);
+                    values.push_back(state.getValue(method));
+                    if (++pointsSinceYield >= kYieldChunkPoints) {
+                        pointsSinceYield = 0;
+                        co_await seastar::coroutine::maybe_yield();
+                    }
                 }
+            } else {
+                std::vector<std::pair<uint64_t, double>> tvPairs;
+                tvPairs.reserve(n);
+                for (auto& [ts, state] : partial.bucketStates) {
+                    tvPairs.emplace_back(ts, state.getValue(method));
+                    if (++pointsSinceYield >= kYieldChunkPoints) {
+                        pointsSinceYield = 0;
+                        co_await seastar::coroutine::maybe_yield();
+                    }
+                }
+                std::sort(tvPairs.begin(), tvPairs.end());
+                for (auto& [ts, val] : tvPairs) {
+                    timestamps.push_back(ts);
+                    values.push_back(val);
+                    if (++pointsSinceYield >= kYieldChunkPoints) {
+                        pointsSinceYield = 0;
+                        co_await seastar::coroutine::maybe_yield();
+                    }
+                }
+            }
+            if (!needsRaw) {
+                partial.bucketStates.releaseWithoutDestroying();
             }
         } else if (partial.collapsedState.has_value()) {
             // Non-bucketed streaming pushdown — single collapsed AggregationState
