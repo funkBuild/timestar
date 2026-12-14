@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aws_credentials.hpp"
 #include "timestar_config.hpp"
 
 #include <cstdint>
@@ -37,7 +38,8 @@ public:
 
     explicit S3Client(BackupS3Config cfg, seastar::abort_source* externalAbort = nullptr,
                       uint32_t requestTimeoutSec = kDefaultRequestTimeoutSec,
-                      uint32_t streamTimeoutSec = kDefaultStreamTimeoutSec);
+                      uint32_t streamTimeoutSec = kDefaultStreamTimeoutSec,
+                      std::shared_ptr<AwsCredentialsProvider> credsProvider = nullptr);
     ~S3Client();
 
     S3Client(const S3Client&) = delete;
@@ -99,7 +101,7 @@ private:
     std::string buildCanonicalUri(std::string_view key) const;
     seastar::http::request buildSignedRequest(std::string_view method, std::string_view key,
                                               const std::vector<std::pair<std::string, std::string>>& queryParams,
-                                              std::string_view payloadSha256Hex) const;
+                                              std::string_view payloadSha256Hex, const AwsCredentials& creds) const;
 
     seastar::future<RawResponse> executeWithRetry(std::string_view opName, std::string_view method,
                                                   std::string_view key,
@@ -113,6 +115,8 @@ private:
                                        const std::string& contentType);
 
     static bool isRetryableStatus(seastar::http::reply::status_type status) noexcept;
+    static bool isExpiredTokenResponse(std::string_view method, seastar::http::reply::status_type status,
+                                       std::string_view body) noexcept;
     bool isAborted() const noexcept;
     seastar::future<> retryBackoff(uint32_t attempt) const;
 
@@ -121,6 +125,7 @@ private:
     seastar::abort_source* externalAbort_ = nullptr;
     uint32_t requestTimeoutSec_ = kDefaultRequestTimeoutSec;
     uint32_t streamTimeoutSec_ = kDefaultStreamTimeoutSec;
+    std::shared_ptr<AwsCredentialsProvider> credsProvider_;
     std::unique_ptr<seastar::http::client> httpClient_;
     bool closed_ = false;
 };

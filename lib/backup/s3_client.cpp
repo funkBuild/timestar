@@ -96,40 +96,142 @@ std::string xmlEscape(std::string_view in) {
     return out;
 }
 
-// Custom connection factory that resolves all DNS records asynchronously via Seastar DNS
-// (bypassing DNS for literal IPs), prefers IPv4 addresses ahead of IPv6, dials addresses
-// in order until one succeeds, and wraps sockets in GnuTLS when TLS is enabled.
-class S3ConnectionFactory final : public seastar::http::connection_factory {
-public:
-    S3ConnectionFactory(std::string host, uint16_t port, bool useTls, bool verifyTls,
-                        seastar::shared_ptr<seastar::tls::certificate_credentials> creds)
-        : host_(std::move(host)), port_(port), useTls_(useTls), verifyTls_(verifyTls), creds_(std::move(creds)) {}
+seastar::future<std::vector<seastar::net::inet_address>> resolveS3HostAbortable(std::string host,
+                                                                                seastar::abort_source* as) {
+    if (as && as->abort_requested()) {
+        throw seastar::abort_requested_exception();
+    }
+    auto parsed = seastar::net::inet_address::parse_numerical(host);
+    if (parsed.has_value()) {
+        co_return std::vector<seastar::net::inet_address>{*parsed};
+    }
 
-    seastar::future<seastar::connected_socket> make(seastar::abort_source* as) override {
-        if (as && as->abort_requested()) {
-            throw seastar::abort_requested_exception();
-        }
+    struct DnsState {
+        seastar::promise<std::vector<seastar::net::inet_address>> pr;
+        bool done = false;
+    };
+    auto state = seastar::make_shared<DnsState>();
+    auto fut = state->pr.get_future();
 
-        std::vector<seastar::net::inet_address> addrs;
-        auto parsed = seastar::net::inet_address::parse_numerical(host_);
-        if (parsed.has_value()) {
-            addrs.push_back(*parsed);
-        } else {
-            auto ent = co_await seastar::net::dns::get_host_by_name(seastar::sstring(host_));
-            if (as && as->abort_requested()) {
-                throw seastar::abort_requested_exception();
+    // Keep subscription on the coroutine frame (not inside DnsState) so no shared_ptr cycle
+    // can ever form; unwinding co_await automatically unlinks and drops the closure's ref.
+    seastar::optimized_optional<seastar::abort_source::subscription> sub;
+    if (as) {
+        sub = as->subscribe([state]() noexcept {
+            if (!state->done) {
+                state->done = true;
+                state->pr.set_exception(seastar::abort_requested_exception());
             }
+        });
+    }
+
+    (void)seastar::net::dns::get_host_by_name(seastar::sstring(host))
+        .then_wrapped([state, host = std::move(host)](seastar::future<seastar::net::hostent> f) mutable {
+            if (state->done) {
+                if (f.failed()) {
+                    (void)f.get_exception();
+                }
+                return;
+            }
+            state->done = true;
+            if (f.failed()) {
+                state->pr.set_exception(f.get_exception());
+                return;
+            }
+            auto ent = f.get();
+            std::vector<seastar::net::inet_address> addrs;
             addrs.reserve(ent.addr_entries.size());
             for (const auto& entry : ent.addr_entries) {
                 addrs.push_back(entry.addr);
             }
             if (addrs.empty()) {
-                throw std::runtime_error("DNS returned no addresses for host: " + host_);
+                state->pr.set_exception(
+                    std::make_exception_ptr(std::runtime_error("DNS returned no addresses for host: " + host)));
+                return;
             }
             // Prefer IPv4 addresses first to avoid stalls on IPv4-only hosts with AAAA records.
             std::stable_partition(addrs.begin(), addrs.end(),
                                   [](const seastar::net::inet_address& a) { return a.is_ipv4(); });
-        }
+            state->pr.set_value(std::move(addrs));
+        });
+
+    auto addrs = co_await std::move(fut);
+    if (as && as->abort_requested()) {
+        throw seastar::abort_requested_exception();
+    }
+    co_return addrs;
+}
+
+seastar::future<seastar::connected_socket> connectS3SocketAbortable(seastar::socket sock, seastar::socket_address addr,
+                                                                    seastar::abort_source* as) {
+    if (as && as->abort_requested()) {
+        throw seastar::abort_requested_exception();
+    }
+
+    struct ConnectState {
+        explicit ConnectState(seastar::socket s) : sock(std::move(s)) {}
+        seastar::socket sock;
+        seastar::promise<seastar::connected_socket> pr;
+        bool done = false;
+    };
+    auto state = seastar::make_shared<ConnectState>(std::move(sock));
+    auto fut = state->pr.get_future();
+
+    // Keep subscription on the coroutine frame (never inside ConnectState) so no shared_ptr
+    // cycle can leak ConnectState / socket FDs on abort or timeout.
+    seastar::optimized_optional<seastar::abort_source::subscription> sub;
+    if (as) {
+        sub = as->subscribe([state]() noexcept {
+            if (!state->done) {
+                state->done = true;
+                try {
+                    state->sock.shutdown();
+                } catch (...) {}
+                state->pr.set_exception(seastar::abort_requested_exception());
+            }
+        });
+    }
+
+    (void)state->sock.connect(addr, {}, seastar::transport::TCP)
+        .then_wrapped([state](seastar::future<seastar::connected_socket> f) mutable {
+            if (state->done) {
+                if (f.failed()) {
+                    (void)f.get_exception();
+                } else {
+                    auto cs = f.get();
+                    cs.shutdown_input();
+                    cs.shutdown_output();
+                }
+                return;
+            }
+            state->done = true;
+            if (f.failed()) {
+                state->pr.set_exception(f.get_exception());
+                return;
+            }
+            state->pr.set_value(f.get());
+        });
+
+    auto cs = co_await std::move(fut);
+    if (as && as->abort_requested()) {
+        cs.shutdown_input();
+        cs.shutdown_output();
+        throw seastar::abort_requested_exception();
+    }
+    co_return cs;
+}
+
+// Custom connection factory that resolves all DNS records asynchronously via Seastar DNS
+// (bypassing DNS for literal IPs), prefers IPv4 addresses ahead of IPv6, dials addresses
+// in order until one succeeds, and wraps sockets in GnuTLS when TLS is enabled.
+class S3ConnectionFactory final : public seastar::http::connection_factory {
+public:
+    S3ConnectionFactory(std::string host, uint16_t port, bool useTls,
+                        seastar::shared_ptr<seastar::tls::certificate_credentials> creds)
+        : host_(std::move(host)), port_(port), useTls_(useTls), creds_(std::move(creds)) {}
+
+    seastar::future<seastar::connected_socket> make(seastar::abort_source* as) override {
+        auto addrs = co_await resolveS3HostAbortable(host_, as);
 
         std::exception_ptr lastErr;
         for (const auto& ip : addrs) {
@@ -138,13 +240,17 @@ public:
             }
             seastar::socket_address addr(ip, port_);
             try {
-                if (useTls_) {
-                    seastar::tls::tls_options opts;
-                    opts.server_name = seastar::sstring(host_);
-                    opts.verify_certificate = verifyTls_;
-                    co_return co_await seastar::tls::connect(creds_, addr, std::move(opts));
-                }
-                co_return co_await seastar::connect(addr, {}, seastar::transport::TCP);
+                seastar::socket sock = [&]() {
+                    if (useTls_) {
+                        seastar::tls::tls_options opts;
+                        opts.server_name = seastar::sstring(host_);
+                        // Skip GnuTLS 10s close_notify bye_timeout so abort/shutdown is immediate.
+                        opts.bye_timeout = std::chrono::seconds(0);
+                        return seastar::tls::socket(creds_, std::move(opts));
+                    }
+                    return seastar::make_socket();
+                }();
+                co_return co_await connectS3SocketAbortable(std::move(sock), addr, as);
             } catch (...) {
                 lastErr = std::current_exception();
             }
@@ -159,7 +265,6 @@ private:
     std::string host_;
     uint16_t port_;
     bool useTls_;
-    bool verifyTls_;
     seastar::shared_ptr<seastar::tls::certificate_credentials> creds_;
 };
 
@@ -409,12 +514,25 @@ S3EndpointInfo resolveS3Endpoint(const BackupS3Config& cfg) {
 }
 
 S3Client::S3Client(BackupS3Config cfg, seastar::abort_source* externalAbort, uint32_t requestTimeoutSec,
-                   uint32_t streamTimeoutSec)
+                   uint32_t streamTimeoutSec, std::shared_ptr<AwsCredentialsProvider> credsProvider)
     : cfg_(std::move(cfg)),
       endpoint_(resolveS3Endpoint(cfg_)),
       externalAbort_(externalAbort),
       requestTimeoutSec_(requestTimeoutSec),
-      streamTimeoutSec_(streamTimeoutSec) {}
+      streamTimeoutSec_(streamTimeoutSec),
+      credsProvider_(std::move(credsProvider)) {
+    if (!credsProvider_) {
+        AwsCredentialsOptions opts;
+        opts.provider = cfg_.credential_provider;
+        opts.staticAccessKeyId = cfg_.access_key_id;
+        opts.staticSecretAccessKey = cfg_.secret_access_key;
+        opts.staticSessionToken = cfg_.session_token;
+        // Keep TLS verification enabled for HTTPS credential endpoints even if the target
+        // S3 endpoint uses a self-signed certificate (cfg_.verify_tls == false).
+        opts.verifyTls = true;
+        credsProvider_ = std::make_shared<AwsCredentialsProvider>(std::move(opts), externalAbort_);
+    }
+}
 
 S3Client::~S3Client() {
     if (httpClient_ && !closed_) {
@@ -428,11 +546,13 @@ seastar::future<> S3Client::init() {
         creds = seastar::make_shared<seastar::tls::certificate_credentials>();
         if (cfg_.verify_tls) {
             co_await creds->set_system_trust();
+        } else {
+            creds->set_enable_certificate_verification(false);
         }
     }
 
-    auto factory = std::make_unique<S3ConnectionFactory>(endpoint_.host, endpoint_.port, endpoint_.useTls,
-                                                         cfg_.verify_tls, std::move(creds));
+    auto factory =
+        std::make_unique<S3ConnectionFactory>(endpoint_.host, endpoint_.port, endpoint_.useTls, std::move(creds));
     unsigned maxConns = std::max<unsigned>(2U, cfg_.max_concurrency * 2U);
     httpClient_ = std::make_unique<seastar::http::client>(std::move(factory), maxConns,
                                                           seastar::http::client::retry_requests::no);
@@ -479,7 +599,8 @@ std::string S3Client::buildCanonicalUri(std::string_view key) const {
 
 seastar::http::request S3Client::buildSignedRequest(std::string_view method, std::string_view key,
                                                     const std::vector<std::pair<std::string, std::string>>& queryParams,
-                                                    std::string_view payloadSha256Hex) const {
+                                                    std::string_view payloadSha256Hex,
+                                                    const AwsCredentials& creds) const {
     const std::string canonicalUri = buildCanonicalUri(key);
     const std::string canonicalQuery = canonicalQueryString(queryParams);
     std::string fullPath = canonicalUri;
@@ -492,7 +613,7 @@ seastar::http::request S3Client::buildSignedRequest(std::string_view method, std
                                             seastar::sstring(fullPath));
 
     auto sig = signS3Request(method, canonicalUri, canonicalQuery, endpoint_.hostHeader, payloadSha256Hex, cfg_.region,
-                             cfg_.access_key_id, cfg_.secret_access_key, cfg_.session_token);
+                             creds.accessKeyId, creds.secretAccessKey, creds.sessionToken);
     req._headers["x-amz-date"] = seastar::sstring(sig.amzDate);
     req._headers["x-amz-content-sha256"] = seastar::sstring(sig.payloadHash);
     if (!sig.securityToken.empty()) {
@@ -507,6 +628,33 @@ seastar::http::request S3Client::buildSignedRequest(std::string_view method, std
 bool S3Client::isRetryableStatus(seastar::http::reply::status_type status) noexcept {
     int code = static_cast<int>(status);
     return code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+}
+
+bool S3Client::isExpiredTokenResponse(std::string_view method, seastar::http::reply::status_type status,
+                                      std::string_view body) noexcept {
+    int code = static_cast<int>(status);
+    if (code != 400 && code != 403) {
+        return false;
+    }
+    // RFC 9110: HEAD replies carry no XML error body; AWS S3 returns HTTP 400 (not 403
+    // AccessDenied) for ExpiredToken/InvalidToken on HEAD. Allow one reactive refresh on HEAD 400.
+    if (method == "HEAD" && body.empty()) {
+        return code == 400;
+    }
+    // Allocation-free tag extraction so this helper is strictly noexcept.
+    constexpr std::string_view kOpen = "<Code>";
+    constexpr std::string_view kClose = "</Code>";
+    auto start = body.find(kOpen);
+    if (start == std::string_view::npos) {
+        return false;
+    }
+    start += kOpen.size();
+    auto end = body.find(kClose, start);
+    if (end == std::string_view::npos) {
+        return false;
+    }
+    std::string_view errCode = body.substr(start, end - start);
+    return errCode == "ExpiredToken" || errCode == "InvalidToken" || errCode == "TokenRefreshRequired";
 }
 
 bool S3Client::isAborted() const noexcept {
@@ -531,19 +679,25 @@ seastar::future<S3Client::RawResponse> S3Client::executeWithRetry(
     }
 
     const uint32_t maxAttempts = cfg_.max_retries + 1;
+    bool refreshedExpiredToken = false;
     std::exception_ptr lastEx;
-    RawResponse lastResp;
 
-    for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    uint32_t attempt = 0;
+    while (attempt < maxAttempts) {
+        if (isAborted()) {
+            throw seastar::abort_requested_exception();
+        }
+        // Resolve credentials outside the S3 transport retry catch block so credential
+        // provider errors (already retried internally) are not multiplied by S3 max_retries.
+        AwsCredentials creds = co_await credsProvider_->getCredentials();
+        const uint64_t usedCredsGen = creds.generation;
+
         RawResponse resp;
         bool gotResponse = false;
         std::string errMsg;
         lastEx = nullptr;
         try {
-            if (isAborted()) {
-                throw seastar::abort_requested_exception();
-            }
-            auto req = buildSignedRequest(method, key, queryParams, payloadSha256Hex);
+            auto req = buildSignedRequest(method, key, queryParams, payloadSha256Hex, creds);
             if (!bodyBytes.empty() || method == "PUT" || method == "POST") {
                 req.write_body(seastar::sstring(contentType), seastar::sstring(bodyBytes.data(), bodyBytes.size()));
             }
@@ -569,15 +723,26 @@ seastar::future<S3Client::RawResponse> S3Client::executeWithRetry(
                 timestar::backup_log.warn("S3 {} '{}' failed ({}), retrying ({}/{})", opName, key, errMsg, attempt + 1,
                                           cfg_.max_retries);
                 co_await retryBackoff(attempt);
+                ++attempt;
                 continue;
             }
             std::rethrow_exception(lastEx);
+        }
+
+        if (!refreshedExpiredToken && credsProvider_->supportsRefresh() &&
+            isExpiredTokenResponse(method, resp.status, resp.body)) {
+            refreshedExpiredToken = true;
+            timestar::backup_log.warn("S3 {} '{}' returned expired/invalid token; refreshing credentials and retrying",
+                                      opName, key);
+            (void)co_await credsProvider_->refreshIfStale(usedCredsGen);
+            continue;
         }
 
         if (isRetryableStatus(resp.status) && attempt + 1 < maxAttempts) {
             timestar::backup_log.warn("S3 {} '{}' returned HTTP {}, retrying ({}/{})", opName, key,
                                       static_cast<int>(resp.status), attempt + 1, cfg_.max_retries);
             co_await retryBackoff(attempt);
+            ++attempt;
             continue;
         }
         co_return resp;
@@ -586,7 +751,7 @@ seastar::future<S3Client::RawResponse> S3Client::executeWithRetry(
     if (lastEx) {
         std::rethrow_exception(lastEx);
     }
-    co_return lastResp;
+    throw std::runtime_error("S3 " + std::string(opName) + " '" + std::string(key) + "' exhausted retries");
 }
 
 seastar::future<bool> S3Client::headObject(const std::string& key) {
@@ -632,17 +797,22 @@ seastar::future<> S3Client::putFileSingle(const std::string& key, const std::str
 
     std::string digest = fileSha256Hex.empty() ? co_await hashFileDma(localPath, 0, fileSize) : fileSha256Hex;
     const uint32_t maxAttempts = cfg_.max_retries + 1;
+    bool refreshedExpiredToken = false;
 
-    for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    uint32_t attempt = 0;
+    while (attempt < maxAttempts) {
+        if (isAborted()) {
+            throw seastar::abort_requested_exception();
+        }
+        AwsCredentials creds = co_await credsProvider_->getCredentials();
+        const uint64_t usedCredsGen = creds.generation;
+
         RawResponse resp;
         bool gotResponse = false;
         std::exception_ptr callEx;
         std::string errMsg;
         try {
-            if (isAborted()) {
-                throw seastar::abort_requested_exception();
-            }
-            auto req = buildSignedRequest("PUT", key, {}, digest);
+            auto req = buildSignedRequest("PUT", key, {}, digest, creds);
             req.write_body(seastar::sstring(contentType), fileSize,
                            [localPath, fileSize](seastar::output_stream<char>& out) {
                                return streamFileRangeToOutput(localPath, 0, fileSize, out);
@@ -669,6 +839,7 @@ seastar::future<> S3Client::putFileSingle(const std::string& key, const std::str
                 timestar::backup_log.warn("S3 PUT '{}' failed ({}), retrying ({}/{})", key, errMsg, attempt + 1,
                                           cfg_.max_retries);
                 co_await retryBackoff(attempt);
+                ++attempt;
                 continue;
             }
             std::rethrow_exception(callEx);
@@ -678,10 +849,19 @@ seastar::future<> S3Client::putFileSingle(const std::string& key, const std::str
         if (code >= 200 && code < 300) {
             co_return;
         }
+        if (!refreshedExpiredToken && credsProvider_->supportsRefresh() &&
+            isExpiredTokenResponse("PUT", resp.status, resp.body)) {
+            refreshedExpiredToken = true;
+            timestar::backup_log.warn("S3 PUT '{}' returned expired/invalid token; refreshing credentials and retrying",
+                                      key);
+            (void)co_await credsProvider_->refreshIfStale(usedCredsGen);
+            continue;
+        }
         if (isRetryableStatus(resp.status) && attempt + 1 < maxAttempts) {
             timestar::backup_log.warn("S3 PUT '{}' returned HTTP {}, retrying ({}/{})", key, code, attempt + 1,
                                       cfg_.max_retries);
             co_await retryBackoff(attempt);
+            ++attempt;
             continue;
         }
         throw std::runtime_error("S3 PUT '" + key + "' failed with HTTP " + std::to_string(code) + ": " +
@@ -731,16 +911,21 @@ seastar::future<> S3Client::putFileMultipart(const std::string& key, const std::
             };
 
             const uint32_t maxAttempts = cfg_.max_retries + 1;
+            bool refreshedExpiredToken = false;
             std::string partEtag;
-            for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+            uint32_t attempt = 0;
+            while (attempt < maxAttempts) {
+                if (isAborted()) {
+                    throw seastar::abort_requested_exception();
+                }
+                AwsCredentials creds = co_await credsProvider_->getCredentials();
+                const uint64_t usedCredsGen = creds.generation;
+
                 RawResponse resp;
                 bool gotResponse = false;
                 std::exception_ptr callEx;
                 try {
-                    if (isAborted()) {
-                        throw seastar::abort_requested_exception();
-                    }
-                    auto req = buildSignedRequest("PUT", key, qParams, partHash);
+                    auto req = buildSignedRequest("PUT", key, qParams, partHash, creds);
                     req.write_body(seastar::sstring("application/octet-stream"), thisLen,
                                    [localPath, offset, thisLen](seastar::output_stream<char>& out) {
                                        return streamFileRangeToOutput(localPath, offset, thisLen, out);
@@ -764,6 +949,7 @@ seastar::future<> S3Client::putFileMultipart(const std::string& key, const std::
                     }
                     if (attempt + 1 < maxAttempts) {
                         co_await retryBackoff(attempt);
+                        ++attempt;
                         continue;
                     }
                     std::rethrow_exception(callEx);
@@ -774,8 +960,18 @@ seastar::future<> S3Client::putFileMultipart(const std::string& key, const std::
                     partEtag = resp.etag;
                     break;
                 }
+                if (!refreshedExpiredToken && credsProvider_->supportsRefresh() &&
+                    isExpiredTokenResponse("PUT", resp.status, resp.body)) {
+                    refreshedExpiredToken = true;
+                    timestar::backup_log.warn(
+                        "S3 UploadPart {} of '{}' returned expired/invalid token; refreshing credentials and retrying",
+                        partNumber, key);
+                    (void)co_await credsProvider_->refreshIfStale(usedCredsGen);
+                    continue;
+                }
                 if (isRetryableStatus(resp.status) && attempt + 1 < maxAttempts) {
                     co_await retryBackoff(attempt);
+                    ++attempt;
                     continue;
                 }
                 throw std::runtime_error("S3 UploadPart " + std::to_string(partNumber) + " of '" + key +
@@ -848,7 +1044,15 @@ seastar::future<std::string> S3Client::getFile(const std::string& key, const std
     }
 
     const uint32_t maxAttempts = cfg_.max_retries + 1;
-    for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    bool refreshedExpiredToken = false;
+    uint32_t attempt = 0;
+    while (attempt < maxAttempts) {
+        if (isAborted()) {
+            throw seastar::abort_requested_exception();
+        }
+        AwsCredentials creds = co_await credsProvider_->getCredentials();
+        const uint64_t usedCredsGen = creds.generation;
+
         std::string actualDigest;
         seastar::http::reply::status_type status = seastar::http::reply::status_type::internal_server_error;
         std::string errBody;
@@ -857,15 +1061,12 @@ seastar::future<std::string> S3Client::getFile(const std::string& key, const std
         std::exception_ptr callEx;
         std::string errMsg;
         try {
-            if (isAborted()) {
-                throw seastar::abort_requested_exception();
-            }
             auto parent = std::filesystem::path(destPath).parent_path().string();
             if (!parent.empty()) {
                 co_await seastar::recursive_touch_directory(parent);
             }
 
-            auto req = buildSignedRequest("GET", key, {}, Sha256::kEmptyHex);
+            auto req = buildSignedRequest("GET", key, {}, Sha256::kEmptyHex, creds);
             ScopedRequestAbort reqAbort(externalAbort_, std::chrono::seconds(streamTimeoutSec_));
             co_await httpClient_->make_request(
                 std::move(req),
@@ -893,6 +1094,7 @@ seastar::future<std::string> S3Client::getFile(const std::string& key, const std
                 timestar::backup_log.warn("S3 GET '{}' failed ({}), retrying ({}/{})", key, errMsg, attempt + 1,
                                           cfg_.max_retries);
                 co_await retryBackoff(attempt);
+                ++attempt;
                 continue;
             }
             std::rethrow_exception(callEx);
@@ -910,10 +1112,20 @@ seastar::future<std::string> S3Client::getFile(const std::string& key, const std
                 co_return actualDigest;
             }
 
+            if (!refreshedExpiredToken && credsProvider_->supportsRefresh() &&
+                isExpiredTokenResponse("GET", status, errBody)) {
+                refreshedExpiredToken = true;
+                timestar::backup_log.warn(
+                    "S3 GET '{}' returned expired/invalid token; refreshing credentials and retrying", key);
+                (void)co_await credsProvider_->refreshIfStale(usedCredsGen);
+                continue;
+            }
+
             if (isRetryableStatus(status) && attempt + 1 < maxAttempts) {
                 timestar::backup_log.warn("S3 GET '{}' returned HTTP {}, retrying ({}/{})", key,
                                           static_cast<int>(status), attempt + 1, cfg_.max_retries);
                 co_await retryBackoff(attempt);
+                ++attempt;
                 continue;
             }
             throw std::runtime_error("S3 GET '" + key + "' failed with HTTP " +

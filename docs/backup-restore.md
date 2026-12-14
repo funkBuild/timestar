@@ -44,6 +44,9 @@ endpoint = ""
 access_key_id = ""
 secret_access_key = ""
 session_token = ""
+# Credential provider: "auto" (static -> ECS/Pod Identity -> EC2 IMDSv2 -> anonymous),
+# "static", "ecs", "imds", or "anonymous".
+credential_provider = "auto"
 path_style = false
 verify_tls = true
 max_concurrency = 4
@@ -66,13 +69,35 @@ All settings can be configured via environment variables (env vars override `tim
 - `TIMESTAR_BACKUP_S3_ENDPOINT` (falls back to `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`)
 - `TIMESTAR_BACKUP_S3_ACCESS_KEY_ID` (falls back to `AWS_ACCESS_KEY_ID`)
 - `TIMESTAR_BACKUP_S3_SECRET_ACCESS_KEY` (falls back to `AWS_SECRET_ACCESS_KEY`)
-- `TIMESTAR_BACKUP_S3_SESSION_TOKEN` (falls back to `AWS_SESSION_TOKEN`)
+- `TIMESTAR_BACKUP_S3_SESSION_TOKEN` (falls back to `AWS_SESSION_TOKEN` when `AWS_ACCESS_KEY_ID` is used)
+- `TIMESTAR_BACKUP_S3_CREDENTIAL_PROVIDER` (`auto`, `static`, `ecs`, `imds`, `anonymous`)
 - `TIMESTAR_BACKUP_S3_PATH_STYLE`
 - `TIMESTAR_BACKUP_S3_VERIFY_TLS`
 - `TIMESTAR_BACKUP_S3_MAX_CONCURRENCY`
 - `TIMESTAR_BACKUP_S3_MAX_RETRIES`
 - `TIMESTAR_BACKUP_S3_MULTIPART_THRESHOLD_BYTES`
 - `TIMESTAR_BACKUP_S3_MULTIPART_PART_BYTES`
+
+### AWS Credential Provider Chain (ECS Task Roles, EKS Pod Identity & EC2 IMDSv2)
+
+When `credential_provider = "auto"` (the default), TimeStar resolves credentials automatically in standard AWS SDK order—no static keys required on ECS or EC2:
+
+1. **Static / Explicit credentials**: Per-request API `s3.*` fields, `timestar.toml`, `TIMESTAR_BACKUP_S3_*`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`.
+2. **ECS Task Role & EKS Pod Identity**:
+   - `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (`http://169.254.170.2<uri>`) — injected automatically by Amazon ECS (Fargate & EC2 launch types).
+   - `AWS_CONTAINER_CREDENTIALS_FULL_URI` with optional `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or `AWS_CONTAINER_AUTHORIZATION_TOKEN` — injected automatically by Amazon EKS Pod Identity (enforces HTTPS or loopback/AWS link-local hosts).
+3. **EC2 Instance Profile (IMDSv2)**: Queries `http://169.254.169.254` (or `AWS_EC2_METADATA_SERVICE_ENDPOINT` / `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6`) using IMDSv2 session tokens unless `AWS_EC2_METADATA_DISABLED=true`.
+4. **Anonymous**: Falls back to unsigned requests if no credentials are available.
+
+Temporary credentials are cached on shard 0, coalesced across concurrent upload fibers, proactively refreshed 5 minutes before `Expiration` (with stale-while-valid fallback + cooldown during transient metadata outages), and reactively refreshed on `ExpiredToken` / `InvalidToken` responses—so long-running multipart uploads and scheduled backups rotate seamlessly.
+
+On **ECS Fargate**, simply attach an IAM Task Role with S3 permissions and set:
+```bash
+TIMESTAR_BACKUP_S3_BUCKET=my-timestar-backups
+TIMESTAR_BACKUP_S3_PREFIX=prod/cluster-1
+TIMESTAR_BACKUP_SCHEDULED_INTERVAL_SECONDS=3600
+AWS_REGION=us-east-1
+```
 
 ## HTTP Backup API
 
