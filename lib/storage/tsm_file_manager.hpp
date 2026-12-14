@@ -132,6 +132,10 @@ private:
     }
 
     std::map<uint64_t, seastar::shared_ptr<TSM>> sequencedTsmFiles;
+    // Guards TSM file unlinking during online snapshot hardlinking so compaction
+    // cannot unlink an input TSM file before the snapshot links it. Compaction
+    // merge I/O itself is completely unblocked.
+    seastar::semaphore snapshotLinkLock_{1};
 
 public:
     // Read-only access to the sequenced TSM file map.
@@ -237,6 +241,11 @@ public:
     // Start background compaction
     seastar::future<> startCompactionLoop();
     seastar::future<> stopCompactionLoop();
+
+    // Acquire exclusive guard preventing TSM file unlinks while hardlinking a snapshot.
+    seastar::future<seastar::semaphore_units<>> acquireSnapshotLinkGuard() {
+        return seastar::get_units(snapshotLinkLock_, 1);
+    }
 
     // Per-shard query I/O semaphore.  Gates concurrent DMA reads during
     // query execution to prevent reactor stalls from unbounded parallel I/O.

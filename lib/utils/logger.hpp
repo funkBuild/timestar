@@ -15,6 +15,7 @@ inline seastar::logger metadata_log("timestar.metadata");
 inline seastar::logger compactor_log("timestar.compactor");
 inline seastar::logger http_log("timestar.http");
 inline seastar::logger query_log("timestar.query");
+inline seastar::logger backup_log("timestar.backup");
 
 // Initialize logging with default or custom level
 inline void init_logging(seastar::log_level level = seastar::log_level::info) {

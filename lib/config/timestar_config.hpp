@@ -301,6 +301,37 @@ struct EngineConfig {
     IOPriorityConfig io_priority;
 };
 
+struct BackupS3Config {
+    std::string bucket;
+    std::string prefix = "timestar-backups";
+    std::string region = "us-east-1";
+    // Empty = AWS S3 (virtual-hosted https://<bucket>.s3.<region>.amazonaws.com).
+    // Set to e.g. "http://minio:9000" or "https://<account>.r2.cloudflarestorage.com"
+    // for S3-compatible object stores.
+    std::string endpoint;
+    std::string access_key_id;
+    std::string secret_access_key;
+    std::string session_token;  // Optional STS temporary session token
+    bool path_style = false;    // Auto-enabled when endpoint is set or bucket has dots over HTTPS
+    bool verify_tls = true;
+    uint32_t max_concurrency = 4;
+    uint32_t max_retries = 4;
+    uint64_t multipart_threshold_bytes = 32ULL * 1024 * 1024;  // 32 MiB
+    uint64_t multipart_part_bytes = 8ULL * 1024 * 1024;        // 8 MiB (AWS S3 minimum is 5 MiB)
+};
+
+struct BackupConfig {
+    // Directory for local snapshots. Empty = <server.data_dir>/.snapshots
+    // Should be on the same filesystem as server.data_dir for instant O(1) hardlinks.
+    std::string snapshot_dir;
+    bool delete_local_after_upload = true;
+    // Periodic automatic snapshot + S3 upload interval in seconds (0 = disabled).
+    uint32_t scheduled_interval_seconds = 0;
+    // Number of local snapshots to retain when delete_local_after_upload = false (0 = unlimited).
+    uint32_t scheduled_retain_local = 1;
+    BackupS3Config s3;
+};
+
 // Seastar settings parsed from [seastar] TOML section.
 // Stored as string key-value pairs; only keys present in the file are set.
 // Keys use underscore naming (matching TOML), and are converted to Seastar's
@@ -321,6 +352,7 @@ struct TimestarConfigParseable {
     EngineConfig engine;
     StreamingConfig streaming;
     DocStoreConfig docstore;
+    BackupConfig backup;
 };
 
 struct TimestarConfig {
@@ -331,6 +363,7 @@ struct TimestarConfig {
     EngineConfig engine;
     StreamingConfig streaming;
     DocStoreConfig docstore;
+    BackupConfig backup;
     SeastarConfig seastar;
 
     // Validate config values. Returns a list of error strings (empty = valid).
@@ -462,9 +495,29 @@ struct glz::meta<timestar::DocStoreConfig> {
 };
 
 template <>
+struct glz::meta<timestar::BackupS3Config> {
+    using T = timestar::BackupS3Config;
+    static constexpr auto value =
+        object("bucket", &T::bucket, "prefix", &T::prefix, "region", &T::region, "endpoint", &T::endpoint,
+               "access_key_id", &T::access_key_id, "secret_access_key", &T::secret_access_key, "session_token",
+               &T::session_token, "path_style", &T::path_style, "verify_tls", &T::verify_tls, "max_concurrency",
+               &T::max_concurrency, "max_retries", &T::max_retries, "multipart_threshold_bytes",
+               &T::multipart_threshold_bytes, "multipart_part_bytes", &T::multipart_part_bytes);
+};
+
+template <>
+struct glz::meta<timestar::BackupConfig> {
+    using T = timestar::BackupConfig;
+    static constexpr auto value =
+        object("snapshot_dir", &T::snapshot_dir, "delete_local_after_upload", &T::delete_local_after_upload,
+               "scheduled_interval_seconds", &T::scheduled_interval_seconds, "scheduled_retain_local",
+               &T::scheduled_retain_local, "s3", &T::s3);
+};
+
+template <>
 struct glz::meta<timestar::TimestarConfigParseable> {
     using T = timestar::TimestarConfigParseable;
     static constexpr auto value =
         object("server", &T::server, "storage", &T::storage, "http", &T::http, "index", &T::index, "engine", &T::engine,
-               "streaming", &T::streaming, "docstore", &T::docstore);
+               "streaming", &T::streaming, "docstore", &T::docstore, "backup", &T::backup);
 };

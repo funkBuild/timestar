@@ -244,6 +244,8 @@ public:
     // ---------------------------------------------------------------- operations
     seastar::future<> flush();    // memtable -> SSTable now
     seastar::future<> compact();  // full compaction
+    seastar::future<std::vector<backup::CapturedFile>> snapshotShard(const std::string& snapshotRootDir,
+                                                                     bool flush = true);
     const DocStoreStats& stats() const { return stats_; }
     index::LsmStore& lsm() { return lsm_; }
     // Declared tables with keys, indexes, TTL and transactions (table_store.hpp).

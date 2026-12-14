@@ -60,6 +60,9 @@ public:
     // Write a full snapshot (compacts the manifest file)
     seastar::future<> writeSnapshot();
 
+    // Serialize the current live file list as a complete v2 CRC-framed MANIFEST image.
+    std::string serializeSnapshotFileBytes() const;
+
     // Recovery: rebuild file set from manifest
     seastar::future<> recover();
 

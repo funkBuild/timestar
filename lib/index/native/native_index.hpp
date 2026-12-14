@@ -287,6 +287,10 @@ public:
     // Persist dirty day bitmaps now (timer callback; also called by close()).
     seastar::future<> flushDayBitmapsNow();
 
+    // Online snapshot of this shard's native index into destDir.
+    seastar::future<std::vector<backup::CapturedFile>> snapshotTo(const std::string& destDir,
+                                                                  const std::string& relPrefix, bool flush = true);
+
     // Durability boundary for a logical write: stage day membership and wait
     // for the index WAL. Low-level getOrCreateSeriesId/indexInsert calls stage
     // changes; Engine calls this once per data batch, before its data WAL.

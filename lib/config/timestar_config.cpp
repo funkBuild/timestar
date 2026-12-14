@@ -204,6 +204,22 @@ std::vector<std::string> TimestarConfig::validate() const {
         errors.emplace_back("docstore.feed_queue_size must be > 0");
     }
 
+    if (backup.s3.max_concurrency == 0) {
+        errors.emplace_back("backup.s3.max_concurrency must be > 0");
+    }
+    if (backup.s3.multipart_part_bytes < 64ULL * 1024) {
+        errors.emplace_back("backup.s3.multipart_part_bytes must be >= 65536");
+    }
+    if (backup.s3.multipart_threshold_bytes < backup.s3.multipart_part_bytes) {
+        errors.emplace_back("backup.s3.multipart_threshold_bytes must be >= backup.s3.multipart_part_bytes");
+    }
+    if (!backup.s3.access_key_id.empty() && backup.s3.secret_access_key.empty()) {
+        errors.emplace_back("backup.s3.secret_access_key must be set when backup.s3.access_key_id is set");
+    }
+    if (backup.s3.access_key_id.empty() && !backup.s3.secret_access_key.empty()) {
+        errors.emplace_back("backup.s3.access_key_id must be set when backup.s3.secret_access_key is set");
+    }
+
     // Validate Seastar-specific settings
     if (seastar.has("task_quota_ms")) {
         const std::string& raw = seastar.get("task_quota_ms");
@@ -343,6 +359,7 @@ TimestarConfig loadConfigFile(const std::string& path) {
     cfg.engine = parsed.engine;
     cfg.streaming = parsed.streaming;
     cfg.docstore = parsed.docstore;
+    cfg.backup = parsed.backup;
 
     // Parse [seastar] section manually
     cfg.seastar = parseSeastarSection(content);
@@ -548,6 +565,51 @@ void applyEnvironmentOverrides(TimestarConfig& cfg) {
     envU64("TIMESTAR_DOCSTORE_MAX_BODY_BYTES", cfg.docstore.max_body_bytes);
     envString("TIMESTAR_DOCSTORE_WAL_SYNC_MODE", cfg.docstore.wal_sync_mode);
     envString("TIMESTAR_DOCSTORE_INDEX_MODE", cfg.docstore.index_mode);
+
+    // Backup & S3
+    envString("TIMESTAR_BACKUP_SNAPSHOT_DIR", cfg.backup.snapshot_dir);
+    envBool("TIMESTAR_BACKUP_DELETE_LOCAL_AFTER_UPLOAD", cfg.backup.delete_local_after_upload);
+    envU32("TIMESTAR_BACKUP_SCHEDULED_INTERVAL_SECONDS", cfg.backup.scheduled_interval_seconds);
+    envU32("TIMESTAR_BACKUP_SCHEDULED_RETAIN_LOCAL", cfg.backup.scheduled_retain_local);
+
+    envString("TIMESTAR_BACKUP_S3_BUCKET", cfg.backup.s3.bucket);
+    envString("TIMESTAR_BACKUP_S3_PREFIX", cfg.backup.s3.prefix);
+    envString("TIMESTAR_BACKUP_S3_REGION", cfg.backup.s3.region);
+    envString("TIMESTAR_BACKUP_S3_ENDPOINT", cfg.backup.s3.endpoint);
+    envString("TIMESTAR_BACKUP_S3_ACCESS_KEY_ID", cfg.backup.s3.access_key_id);
+    envString("TIMESTAR_BACKUP_S3_SECRET_ACCESS_KEY", cfg.backup.s3.secret_access_key);
+    envString("TIMESTAR_BACKUP_S3_SESSION_TOKEN", cfg.backup.s3.session_token);
+    envBool("TIMESTAR_BACKUP_S3_PATH_STYLE", cfg.backup.s3.path_style);
+    envBool("TIMESTAR_BACKUP_S3_VERIFY_TLS", cfg.backup.s3.verify_tls);
+    envU32("TIMESTAR_BACKUP_S3_MAX_CONCURRENCY", cfg.backup.s3.max_concurrency);
+    envU32("TIMESTAR_BACKUP_S3_MAX_RETRIES", cfg.backup.s3.max_retries);
+    envU64("TIMESTAR_BACKUP_S3_MULTIPART_THRESHOLD_BYTES", cfg.backup.s3.multipart_threshold_bytes);
+    envU64("TIMESTAR_BACKUP_S3_MULTIPART_PART_BYTES", cfg.backup.s3.multipart_part_bytes);
+
+    // Standard AWS SDK environment fallbacks when explicit TIMESTAR_BACKUP_S3_* / TOML values are unset
+    if (cfg.backup.s3.access_key_id.empty()) {
+        envString("AWS_ACCESS_KEY_ID", cfg.backup.s3.access_key_id);
+    }
+    if (cfg.backup.s3.secret_access_key.empty()) {
+        envString("AWS_SECRET_ACCESS_KEY", cfg.backup.s3.secret_access_key);
+    }
+    if (cfg.backup.s3.session_token.empty()) {
+        envString("AWS_SESSION_TOKEN", cfg.backup.s3.session_token);
+    }
+    if (!envStr("TIMESTAR_BACKUP_S3_REGION") && cfg.backup.s3.region == "us-east-1") {
+        if (auto v = envStr("AWS_REGION")) {
+            cfg.backup.s3.region = v;
+        } else if (auto v2 = envStr("AWS_DEFAULT_REGION")) {
+            cfg.backup.s3.region = v2;
+        }
+    }
+    if (cfg.backup.s3.endpoint.empty()) {
+        if (auto v = envStr("AWS_ENDPOINT_URL_S3")) {
+            cfg.backup.s3.endpoint = v;
+        } else if (auto v2 = envStr("AWS_ENDPOINT_URL")) {
+            cfg.backup.s3.endpoint = v2;
+        }
+    }
 
     // Seastar — these go into the string map
     auto envSeastar = [&](const char* envName, const char* key) {

@@ -117,6 +117,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfmt10 \
     liblz4-1 \
     libgnutls30t64 \
+    ca-certificates \
     libatomic1 \
     libsctp1 \
     libprotobuf32t64 \

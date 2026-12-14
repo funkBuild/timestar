@@ -11,6 +11,7 @@ file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
     utils/*.cpp
     retention/*.cpp
     config/*.cpp
+    backup/*.cpp
 )
 # Exclude deprecated implementation files
 list(FILTER SRC_FILES EXCLUDE REGEX ".*/deprecated/.*")
@@ -67,6 +68,7 @@ target_include_directories(libtimestar PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/utils
     ${CMAKE_CURRENT_SOURCE_DIR}/retention
     ${CMAKE_CURRENT_SOURCE_DIR}/config
+    ${CMAKE_CURRENT_SOURCE_DIR}/backup
 )
 # Third-party headers consumed via plain paths go in as SYSTEM so their
 # diagnostics do not count against our warning set.

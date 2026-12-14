@@ -4,6 +4,7 @@
 #include "sstable.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
 #include <string>
@@ -34,6 +35,9 @@ struct CompactionConfig {
     // The owning store's block-read limiter, shared with its query readers so
     // compaction input reads are bounded by the same budget. May be null.
     seastar::semaphore* blockReadSemaphore = nullptr;
+    // Optional callback to unlink (or defer unlinking) retired input SSTables
+    // while an online snapshot is hardlinking live files.
+    std::function<seastar::future<>(std::string)> retireFile;
 };
 
 // Compaction engine: merges multiple SSTables into fewer, larger SSTables.

@@ -43,6 +43,7 @@ file(GLOB_RECURSE UNIT_FUZZ_TESTS CONFIGURE_DEPENDS unit/fuzz/*.cpp)
 file(GLOB_RECURSE UNIT_CORE_TESTS CONFIGURE_DEPENDS unit/core/*.cpp)
 file(GLOB_RECURSE UNIT_RETENTION_TESTS CONFIGURE_DEPENDS unit/retention/*.cpp)
 file(GLOB_RECURSE UNIT_UTILS_TESTS CONFIGURE_DEPENDS unit/utils/*.cpp)
+file(GLOB_RECURSE UNIT_BACKUP_TESTS CONFIGURE_DEPENDS unit/backup/*.cpp)
 file(GLOB_RECURSE INTEGRATION_TESTS CONFIGURE_DEPENDS integration/*.cpp)
 file(GLOB_RECURSE E2E_TESTS CONFIGURE_DEPENDS e2e/*.cpp)
 file(GLOB_RECURSE PERFORMANCE_TESTS CONFIGURE_DEPENDS performance/*.cpp)
@@ -75,6 +76,7 @@ set(TEST_SRCS
     ${UNIT_CORE_TESTS}
     ${UNIT_RETENTION_TESTS}
     ${UNIT_UTILS_TESTS}
+    ${UNIT_BACKUP_TESTS}
     ${INTEGRATION_TESTS}
     ${E2E_TESTS}
     ${PERFORMANCE_TESTS}
@@ -153,6 +155,7 @@ set(UNIT_TEST_SRCS
     ${UNIT_CORE_TESTS}
     ${UNIT_RETENTION_TESTS}
     ${UNIT_UTILS_TESTS}
+    ${UNIT_BACKUP_TESTS}
 )
 add_executable(timestar_unit_test ${UNIT_TEST_SRCS})
 target_link_libraries(timestar_unit_test libtimestar libtimestar_proto_conv timestar_proto gtest_main)
@@ -184,6 +187,16 @@ target_compile_definitions(timestar_docstore_test PRIVATE INDEX_CRASH_WORKER_PAT
     TABLE_CRASH_WORKER_PATH="$<TARGET_FILE:timestar_table_crash_worker>")
 
 add_dependencies(timestar_docstore_test timestar_index_crash_worker timestar_table_crash_worker)
+
+# Backup & S3 tests standalone target for fast iteration
+add_executable(timestar_backup_test
+    main.cpp
+    ${UNIT_BACKUP_TESTS}
+)
+target_link_libraries(timestar_backup_test
+    "$<LINK_GROUP:RESCAN,libtimestar,libtimestar_proto_conv>" timestar_proto gtest_main)
+target_include_directories(timestar_backup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(timestar_backup_test PRIVATE ${SOURCE_INSPECTION_DEFS})
 
 # Integration tests only
 if(INTEGRATION_TESTS)

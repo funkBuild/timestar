@@ -10,6 +10,7 @@
 #include "schema_update.hpp"
 #include "series_id.hpp"
 #include "shard_query.hpp"
+#include "snapshot_io.hpp"
 #include "subscription_manager.hpp"
 #include "timestar_config.hpp"
 #include "timestar_value.hpp"
@@ -548,6 +549,10 @@ public:
     };
 
     seastar::future<DeleteResult> deleteByPattern(const DeleteRequest& request);
+
+    // Online snapshot of this shard's TSDB data (WALs, TSMs, tombstones) and NativeIndex.
+    seastar::future<std::vector<timestar::backup::CapturedFile>> snapshotShard(const std::string& snapshotRootDir,
+                                                                               bool flush = true);
 
     std::string basePath();
 };
