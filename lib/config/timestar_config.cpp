@@ -213,6 +213,12 @@ std::vector<std::string> TimestarConfig::validate() const {
     if (backup.s3.multipart_threshold_bytes < backup.s3.multipart_part_bytes) {
         errors.emplace_back("backup.s3.multipart_threshold_bytes must be >= backup.s3.multipart_part_bytes");
     }
+    if (!backup.s3.credential_provider.empty() && backup.s3.credential_provider != "auto" &&
+        backup.s3.credential_provider != "static" && backup.s3.credential_provider != "ecs" &&
+        backup.s3.credential_provider != "imds" && backup.s3.credential_provider != "anonymous") {
+        errors.emplace_back(
+            "backup.s3.credential_provider must be \"auto\", \"static\", \"ecs\", \"imds\", or \"anonymous\"");
+    }
     if (!backup.s3.access_key_id.empty() && backup.s3.secret_access_key.empty()) {
         errors.emplace_back("backup.s3.secret_access_key must be set when backup.s3.access_key_id is set");
     }
@@ -579,6 +585,7 @@ void applyEnvironmentOverrides(TimestarConfig& cfg) {
     envString("TIMESTAR_BACKUP_S3_ACCESS_KEY_ID", cfg.backup.s3.access_key_id);
     envString("TIMESTAR_BACKUP_S3_SECRET_ACCESS_KEY", cfg.backup.s3.secret_access_key);
     envString("TIMESTAR_BACKUP_S3_SESSION_TOKEN", cfg.backup.s3.session_token);
+    envString("TIMESTAR_BACKUP_S3_CREDENTIAL_PROVIDER", cfg.backup.s3.credential_provider);
     envBool("TIMESTAR_BACKUP_S3_PATH_STYLE", cfg.backup.s3.path_style);
     envBool("TIMESTAR_BACKUP_S3_VERIFY_TLS", cfg.backup.s3.verify_tls);
     envU32("TIMESTAR_BACKUP_S3_MAX_CONCURRENCY", cfg.backup.s3.max_concurrency);
@@ -586,28 +593,44 @@ void applyEnvironmentOverrides(TimestarConfig& cfg) {
     envU64("TIMESTAR_BACKUP_S3_MULTIPART_THRESHOLD_BYTES", cfg.backup.s3.multipart_threshold_bytes);
     envU64("TIMESTAR_BACKUP_S3_MULTIPART_PART_BYTES", cfg.backup.s3.multipart_part_bytes);
 
-    // Standard AWS SDK environment fallbacks when explicit TIMESTAR_BACKUP_S3_* / TOML values are unset
-    if (cfg.backup.s3.access_key_id.empty()) {
-        envString("AWS_ACCESS_KEY_ID", cfg.backup.s3.access_key_id);
+    // Standard AWS SDK environment fallbacks when explicit TIMESTAR_BACKUP_S3_* / TOML values are unset.
+    // Treat empty AWS_* env vars as unset, and inherit AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+    // AWS_SESSION_TOKEN as an atomic bundle only when neither static key nor secret was already set.
+    auto nonEmptyEnvStr = [&](const char* name) -> std::optional<std::string> {
+        if (const char* v = envStr(name); v && v[0] != '\0') {
+            return std::string(v);
+        }
+        return std::nullopt;
+    };
+    if (cfg.backup.s3.access_key_id.empty() && cfg.backup.s3.secret_access_key.empty()) {
+        auto ak = nonEmptyEnvStr("AWS_ACCESS_KEY_ID");
+        auto sk = nonEmptyEnvStr("AWS_SECRET_ACCESS_KEY");
+        if (ak || sk) {
+            if (ak) {
+                cfg.backup.s3.access_key_id = *ak;
+            }
+            if (sk) {
+                cfg.backup.s3.secret_access_key = *sk;
+            }
+            if (cfg.backup.s3.session_token.empty()) {
+                if (auto st = nonEmptyEnvStr("AWS_SESSION_TOKEN")) {
+                    cfg.backup.s3.session_token = *st;
+                }
+            }
+        }
     }
-    if (cfg.backup.s3.secret_access_key.empty()) {
-        envString("AWS_SECRET_ACCESS_KEY", cfg.backup.s3.secret_access_key);
-    }
-    if (cfg.backup.s3.session_token.empty()) {
-        envString("AWS_SESSION_TOKEN", cfg.backup.s3.session_token);
-    }
-    if (!envStr("TIMESTAR_BACKUP_S3_REGION") && cfg.backup.s3.region == "us-east-1") {
-        if (auto v = envStr("AWS_REGION")) {
-            cfg.backup.s3.region = v;
-        } else if (auto v2 = envStr("AWS_DEFAULT_REGION")) {
-            cfg.backup.s3.region = v2;
+    if (!nonEmptyEnvStr("TIMESTAR_BACKUP_S3_REGION") && cfg.backup.s3.region == "us-east-1") {
+        if (auto v = nonEmptyEnvStr("AWS_REGION")) {
+            cfg.backup.s3.region = *v;
+        } else if (auto v2 = nonEmptyEnvStr("AWS_DEFAULT_REGION")) {
+            cfg.backup.s3.region = *v2;
         }
     }
     if (cfg.backup.s3.endpoint.empty()) {
-        if (auto v = envStr("AWS_ENDPOINT_URL_S3")) {
-            cfg.backup.s3.endpoint = v;
-        } else if (auto v2 = envStr("AWS_ENDPOINT_URL")) {
-            cfg.backup.s3.endpoint = v2;
+        if (auto v = nonEmptyEnvStr("AWS_ENDPOINT_URL_S3")) {
+            cfg.backup.s3.endpoint = *v;
+        } else if (auto v2 = nonEmptyEnvStr("AWS_ENDPOINT_URL")) {
+            cfg.backup.s3.endpoint = *v2;
         }
     }
 

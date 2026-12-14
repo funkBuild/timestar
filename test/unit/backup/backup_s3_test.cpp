@@ -1,3 +1,4 @@
+#include "backup/aws_credentials.hpp"
 #include "backup/s3_client.hpp"
 #include "backup/s3_sigv4.hpp"
 #include "backup/snapshot_io.hpp"
@@ -100,6 +101,7 @@ public:
     std::string expectedBucket = "test-bucket";
     std::string expectedAccessKey = "AKIAIOSFODNN7EXAMPLE";
     std::string expectedSessionToken;
+    std::string expiredAccessKey;  // If non-empty, requests signed with this key get 400 ExpiredToken
     size_t listPageSize = 1000;
     int failNextRequestsWith503 = 0;
     bool permanent500 = false;
@@ -124,6 +126,8 @@ public:
         installRoutes(server_->_routes);
         seastar::listen_options lo;
         lo.reuse_address = true;
+        lo.lba = seastar::server_socket::load_balancing_algorithm::fixed;
+        lo.fixed_cpu = seastar::this_shard_id();
         co_await server_->listen(seastar::socket_address(seastar::net::inet_address("127.0.0.1"), port_), lo);
     }
 
@@ -245,6 +249,18 @@ private:
                 co_await seastar::sleep_abortable(std::chrono::milliseconds(artificialPutDelayMs), stopAbort_);
             } catch (const seastar::sleep_aborted&) {
                 rep->set_status(seastar::http::reply::status_type::service_unavailable);
+                co_return rep;
+            }
+        }
+
+        if (!expiredAccessKey.empty()) {
+            auto auth = req->get_header("Authorization");
+            std::string expiredPrefix = "AWS4-HMAC-SHA256 Credential=" + expiredAccessKey + "/";
+            if (std::string_view(auth.data(), auth.size()).starts_with(expiredPrefix)) {
+                rep->set_status(seastar::http::reply::status_type::bad_request);
+                rep->_content =
+                    "<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>";
+                rep->set_content_type("application/xml");
                 co_return rep;
             }
         }
@@ -1609,4 +1625,702 @@ TEST(BackupAdversarialTest, PerRequestTimeoutAbortsHungS3Client) {
     auto elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     EXPECT_GE(elapsedMs, 800.0);
     EXPECT_LT(elapsedMs, 3500.0);
+}
+
+// =============================================================================
+// 7. AWS Credential Provider Chain Tests (ECS Task Role, Pod Identity, IMDSv2)
+// =============================================================================
+
+namespace {
+
+class MockAwsMetadataServer {
+public:
+    struct CredEntry {
+        std::string accessKeyId;
+        std::string secretAccessKey;
+        std::string token;
+        std::string expirationIso;
+    };
+
+    std::vector<CredEntry> sequence;
+    size_t nextIdx = 0;
+    std::string expectedEcsPath = "/v2/credentials/task-role-123";
+    std::string expectedAuthHeader;
+    std::string imdsRoleName = "timestar-backup-role";
+    std::string imdsToken = "AQAEAA-mock-imdsv2-token";
+    std::string rawOverrideBody;  // If non-empty, returned verbatim as ECS/IMDS credential JSON
+    int failNextMetaWith503 = 0;
+    uint64_t ecsRequests = 0;
+    uint64_t imdsTokenRequests = 0;
+    uint64_t imdsRoleRequests = 0;
+    uint64_t imdsCredRequests = 0;
+
+    seastar::future<> start() {
+        port_ = pickFreeLoopbackPort();
+        server_ = std::make_unique<seastar::httpd::http_server>("mock_aws_meta");
+        server_->set_content_streaming(true);
+        installRoutes(server_->_routes);
+        seastar::listen_options lo;
+        lo.reuse_address = true;
+        lo.lba = seastar::server_socket::load_balancing_algorithm::fixed;
+        lo.fixed_cpu = seastar::this_shard_id();
+        co_await server_->listen(seastar::socket_address(seastar::net::inet_address("127.0.0.1"), port_), lo);
+    }
+
+    seastar::future<> stop() {
+        if (server_) {
+            co_await server_->stop();
+            server_.reset();
+        }
+    }
+
+    std::string baseUrl() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+private:
+    const CredEntry& nextCreds() {
+        size_t idx = std::min(nextIdx, sequence.size() - 1);
+        if (nextIdx + 1 < sequence.size()) {
+            ++nextIdx;
+        }
+        return sequence[idx];
+    }
+
+    static std::string credsJson(const CredEntry& c) {
+        return R"({"Code":"Success","Type":"AWS-HMAC","AccessKeyId":")" + c.accessKeyId + R"(","SecretAccessKey":")" +
+               c.secretAccessKey + R"(","Token":")" + c.token + R"(","Expiration":")" + c.expirationIso + R"("})";
+    }
+
+    seastar::future<std::unique_ptr<seastar::http::reply>> handle(std::unique_ptr<seastar::http::request> req,
+                                                                  std::unique_ptr<seastar::http::reply> rep) {
+        seastar::sstring body;
+        if (req->content_stream) {
+            (void)co_await timestar::http::readRequestBody(*req, 1024 * 1024, body);
+        }
+
+        const std::string method(req->_method.data(), req->_method.size());
+        const std::string url(req->_url.data(), req->_url.size());
+
+        if (failNextMetaWith503 > 0) {
+            --failNextMetaWith503;
+            rep->set_status(seastar::http::reply::status_type::service_unavailable);
+            rep->_content = R"({"Code":"ServiceUnavailable","Message":"Injected 503"})";
+            rep->set_content_type("application/json");
+            co_return rep;
+        }
+
+        // IMDSv2 Step 1: PUT /latest/api/token
+        if (method == "PUT" && url == "/latest/api/token") {
+            ++imdsTokenRequests;
+            auto ttl = req->get_header("X-aws-ec2-metadata-token-ttl-seconds");
+            if (ttl.empty()) {
+                rep->set_status(seastar::http::reply::status_type::bad_request);
+                co_return rep;
+            }
+            rep->set_status(seastar::http::reply::status_type::ok);
+            rep->_content = seastar::sstring(imdsToken);
+            rep->set_content_type("text/plain");
+            co_return rep;
+        }
+
+        // IMDSv2 Step 2: GET /latest/meta-data/iam/security-credentials/
+        if (method == "GET" && url == "/latest/meta-data/iam/security-credentials/") {
+            ++imdsRoleRequests;
+            if (req->get_header("X-aws-ec2-metadata-token") != imdsToken) {
+                rep->set_status(seastar::http::reply::status_type::unauthorized);
+                co_return rep;
+            }
+            rep->set_status(seastar::http::reply::status_type::ok);
+            rep->_content = seastar::sstring(imdsRoleName + "\n");
+            rep->set_content_type("text/plain");
+            co_return rep;
+        }
+
+        // IMDSv2 Step 3: GET /latest/meta-data/iam/security-credentials/<role>
+        if (method == "GET" && url == "/latest/meta-data/iam/security-credentials/" + imdsRoleName) {
+            ++imdsCredRequests;
+            if (req->get_header("X-aws-ec2-metadata-token") != imdsToken) {
+                rep->set_status(seastar::http::reply::status_type::unauthorized);
+                co_return rep;
+            }
+            rep->set_status(seastar::http::reply::status_type::ok);
+            rep->_content = seastar::sstring(rawOverrideBody.empty() ? credsJson(nextCreds()) : rawOverrideBody);
+            rep->set_content_type("application/json");
+            co_return rep;
+        }
+
+        // ECS / Pod Identity container credentials
+        if (method == "GET" && url == expectedEcsPath) {
+            ++ecsRequests;
+            if (!expectedAuthHeader.empty() && req->get_header("Authorization") != expectedAuthHeader) {
+                rep->set_status(seastar::http::reply::status_type::forbidden);
+                rep->_content = R"({"Code":"AccessDenied","Message":"Invalid authorization token"})";
+                rep->set_content_type("application/json");
+                co_return rep;
+            }
+            rep->set_status(seastar::http::reply::status_type::ok);
+            rep->_content = seastar::sstring(rawOverrideBody.empty() ? credsJson(nextCreds()) : rawOverrideBody);
+            rep->set_content_type("application/json");
+            co_return rep;
+        }
+
+        rep->set_status(seastar::http::reply::status_type::not_found);
+        co_return rep;
+    }
+
+    class RouteHandler final : public seastar::httpd::handler_base {
+    public:
+        explicit RouteHandler(MockAwsMetadataServer* owner) : owner_(owner) {}
+        seastar::future<std::unique_ptr<seastar::http::reply>> handle(
+            const seastar::sstring& /*path*/, std::unique_ptr<seastar::http::request> req,
+            std::unique_ptr<seastar::http::reply> rep) override {
+            return owner_->handle(std::move(req), std::move(rep));
+        }
+
+    private:
+        MockAwsMetadataServer* owner_;
+    };
+
+    void installRoutes(seastar::httpd::routes& r) {
+        using op = seastar::httpd::operation_type;
+        for (auto m : {op::GET, op::PUT}) {
+            r.add(m, seastar::httpd::url("").remainder("any"), new RouteHandler(this));
+        }
+    }
+
+    uint16_t port_ = 0;
+    std::unique_ptr<seastar::httpd::http_server> server_;
+};
+
+std::string isoUtcOffsetSeconds(int64_t deltaSec) {
+    auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now() + std::chrono::seconds(deltaSec));
+    std::tm tmUtc{};
+    gmtime_r(&t, &tmUtc);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
+    return std::string(buf);
+}
+
+}  // namespace
+
+TEST(BackupAwsCredentialsTest, Iso8601ParserAndSsrfGuard) {
+    auto tp1 = parseIso8601Utc("2026-12-14T22:00:00Z");
+    ASSERT_TRUE(tp1.has_value());
+    auto tp2 = parseIso8601Utc("2026-12-14T22:00:00.123456Z");
+    ASSERT_TRUE(tp2.has_value());
+    EXPECT_EQ(tp1.value(), tp2.value());
+    auto tp3 = parseIso8601Utc("2026-12-14T22:00:00+00:00");
+    ASSERT_TRUE(tp3.has_value());
+    EXPECT_EQ(tp1.value(), tp3.value());
+    EXPECT_FALSE(parseIso8601Utc("not-a-timestamp").has_value());
+    EXPECT_FALSE(parseIso8601Utc("2026-13-01T00:00:00Z").has_value());
+    // Years > 2260 must return nullopt instead of overflowing int64 nanoseconds (UB)
+    EXPECT_FALSE(parseIso8601Utc("9999-12-31T23:59:59Z").has_value());
+    EXPECT_FALSE(parseIso8601Utc("1969-12-31T23:59:59Z").has_value());
+
+    // Allowed URIs (HTTPS, loopback, ECS 169.254.170.2, EKS Pod Identity 169.254.170.23 / [fd00:ec2::23])
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("https://creds.internal.example.com/v1/creds"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://169.254.170.2/v2/credentials/abc"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://169.254.170.23/v1/credentials"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://[fd00:ec2::23]/v1/credentials"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://127.0.0.1:8080/v1/credentials"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://127.0.0.2:8080/v1/credentials"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://127.0.0.1?token=1"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://localhost:8080/v1/credentials"));
+    EXPECT_TRUE(isAllowedContainerCredentialsUri("http://[::1]:8080/v1/credentials"));
+
+    // Rejected URIs (SSRF, byte-order, query-delimiter, and CRLF header injection protection)
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://169.254.169.254/latest/meta-data/"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://evil.example.com/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://evil.example.com?http://127.0.0.1/"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://1.0.0.127:8080/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://10.0.0.5/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://user@127.0.0.1/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://127.0.0.1%eth0/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://::1:8080/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://fd00:ec2::23:80/creds"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("http://127.0.0.1/v1\r\nX-Injected: 1"));
+    EXPECT_FALSE(isAllowedContainerCredentialsUri("file:///etc/passwd"));
+}
+
+TEST(BackupAwsCredentialsTest, EcsRelativeAndFullUriWithTokenFileAndProactiveRefresh) {
+    MockAwsMetadataServer meta;
+    meta.sequence = {
+        {"ASIAFIRSTKEY00000001", "secret-first-111", "session-tok-1", isoUtcOffsetSeconds(60)},     // within 5m buffer!
+        {"ASIASECONDKEY0000002", "secret-second-222", "session-tok-2", isoUtcOffsetSeconds(3600)},  // fresh 1h lease
+    };
+    meta.start().get();
+    auto stopMeta = seastar::defer([&]() noexcept {
+        try {
+            meta.stop().get();
+        } catch (...) {}
+    });
+
+    // 1. ECS relative URI + proactive refresh when Expiration is within refreshBufferSec (300s)
+    {
+        AwsCredentialsOptions opts;
+        opts.provider = "auto";
+        opts.ecsBaseUrl = meta.baseUrl();
+        opts.ecsRelativeUriOverride = meta.expectedEcsPath;
+        opts.imdsDisabledOverride = true;
+
+        AwsCredentialsProvider provider(opts);
+        EXPECT_TRUE(provider.supportsRefresh());
+
+        // First fetch returns key #1 (expires in 60s < 300s proactive buffer).
+        auto c1 = provider.getCredentials().get();
+        EXPECT_EQ(c1.accessKeyId, "ASIAFIRSTKEY00000001");
+        EXPECT_EQ(c1.sessionToken, "session-tok-1");
+        EXPECT_EQ(provider.fetchCount(), 1u);
+
+        // Next call sees expiration within 5m refresh window -> proactively rotates to key #2!
+        auto c2 = provider.getCredentials().get();
+        EXPECT_EQ(c2.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(c2.sessionToken, "session-tok-2");
+        EXPECT_EQ(provider.fetchCount(), 2u);
+
+        // Subsequent calls hit cache (zero additional HTTP requests!)
+        auto c3 = provider.getCredentials().get();
+        EXPECT_EQ(c3.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(provider.fetchCount(), 2u);
+    }
+
+    // 2. EKS Pod Identity / ECS Full URI with AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE + single-flight coalescing
+    {
+        const std::string tmpDir = makeUniqueTempDir("pod_id_tok");
+        auto cleanDir = seastar::defer([&]() noexcept {
+            std::error_code ec;
+            fs::remove_all(tmpDir, ec);
+        });
+        const std::string tokPath = tmpDir + "/pod-identity.jwt";
+        writeFileAtomicDma(tokPath, "Bearer pod-identity-secret-jwt\n").get();
+
+        meta.expectedEcsPath = "/v1/pod-credentials";
+        meta.expectedAuthHeader = "Bearer pod-identity-secret-jwt";
+        meta.nextIdx = 1;  // Return fresh 1h creds
+        uint64_t beforeReqs = meta.ecsRequests;
+
+        AwsCredentialsOptions opts;
+        opts.provider = "ecs";
+        opts.ecsFullUriOverride = meta.baseUrl() + "/v1/pod-credentials";
+        opts.ecsAuthTokenFileOverride = tokPath;
+        opts.imdsDisabledOverride = true;
+
+        AwsCredentialsProvider provider(opts);
+        // Launch 4 concurrent getCredentials() calls -> must coalesce into ONE metadata HTTP fetch!
+        auto f1 = provider.getCredentials();
+        auto f2 = provider.getCredentials();
+        auto f3 = provider.getCredentials();
+        auto f4 = provider.getCredentials();
+        auto r1 = f1.get();
+        auto r2 = f2.get();
+        auto r3 = f3.get();
+        auto r4 = f4.get();
+
+        EXPECT_EQ(r1.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(r2.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(r3.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(r4.accessKeyId, "ASIASECONDKEY0000002");
+        EXPECT_EQ(meta.ecsRequests - beforeReqs, 1u);
+    }
+}
+
+TEST(BackupAwsCredentialsTest, ImdsV2TokenRoleAndCredentialsFlow) {
+    MockAwsMetadataServer meta;
+    meta.sequence = {
+        {"ASIAIMDSKEY000000001", "secret-imds-111", "imds-session-tok-1", isoUtcOffsetSeconds(3600)},
+    };
+    meta.start().get();
+    auto stopMeta = seastar::defer([&]() noexcept {
+        try {
+            meta.stop().get();
+        } catch (...) {}
+    });
+
+    AwsCredentialsOptions opts;
+    opts.provider = "imds";
+    opts.imdsBaseUrl = meta.baseUrl();
+    opts.imdsDisabledOverride = false;
+
+    AwsCredentialsProvider provider(opts);
+    auto creds = provider.getCredentials().get();
+    EXPECT_EQ(creds.accessKeyId, "ASIAIMDSKEY000000001");
+    EXPECT_EQ(creds.secretAccessKey, "secret-imds-111");
+    EXPECT_EQ(creds.sessionToken, "imds-session-tok-1");
+    EXPECT_EQ(meta.imdsTokenRequests, 1u);
+    EXPECT_EQ(meta.imdsRoleRequests, 1u);
+    EXPECT_EQ(meta.imdsCredRequests, 1u);
+
+    // Explicitly disabled IMDS must throw in "imds" mode
+    AwsCredentialsOptions disabledOpts = opts;
+    disabledOpts.imdsDisabledOverride = true;
+    AwsCredentialsProvider disabledProvider(disabledOpts);
+    EXPECT_THROW(disabledProvider.getCredentials().get(), std::runtime_error);
+}
+
+TEST(BackupAwsCredentialsTest, S3ClientEndToEndWithEcsRotationAndExpiredTokenRetry) {
+    MockAwsMetadataServer meta;
+    meta.sequence = {
+        {"ASIAOLDKEY0000000001", "secret-old-111", "tok-old-1", isoUtcOffsetSeconds(3600)},
+        {"ASIANEWKEY0000000002", "secret-new-222", "tok-new-2", isoUtcOffsetSeconds(3600)},
+    };
+    meta.start().get();
+    auto stopMeta = seastar::defer([&]() noexcept {
+        try {
+            meta.stop().get();
+        } catch (...) {}
+    });
+
+    MockS3Server s3;
+    s3.expectedAccessKey = "ASIAOLDKEY0000000001";
+    s3.expectedSessionToken = "tok-old-1";
+    s3.start().get();
+    auto stopS3 = seastar::defer([&]() noexcept {
+        try {
+            s3.stop().get();
+        } catch (...) {}
+    });
+
+    BackupS3Config cfg = s3.makeS3Config("ecs-e2e");
+    cfg.access_key_id.clear();
+    cfg.secret_access_key.clear();
+    cfg.session_token.clear();
+    cfg.credential_provider = "ecs";
+    cfg.max_retries = 0;  // Proves ExpiredToken recovery works even with max_retries == 0!
+
+    AwsCredentialsOptions credOpts;
+    credOpts.provider = "ecs";
+    credOpts.ecsBaseUrl = meta.baseUrl();
+    credOpts.ecsRelativeUriOverride = meta.expectedEcsPath;
+    credOpts.imdsDisabledOverride = true;
+    auto provider = std::make_shared<AwsCredentialsProvider>(credOpts);
+
+    S3Client client(cfg, nullptr, S3Client::kDefaultRequestTimeoutSec, S3Client::kDefaultStreamTimeoutSec, provider);
+    client.init().get();
+    auto closeClient = seastar::defer([&]() noexcept {
+        try {
+            client.close().get();
+        } catch (...) {}
+    });
+
+    // 1. Initial upload uses ECS key #1 + session token #1
+    client.putBytes("ecs-e2e/first.txt", "hello-ecs-1").get();
+    EXPECT_EQ(s3.objects["ecs-e2e/first.txt"], "hello-ecs-1");
+    EXPECT_EQ(provider->fetchCount(), 1u);
+
+    // 2. Simulate early token expiration on S3: S3 rejects key #1 with HTTP 400 ExpiredToken
+    //    and now expects rotated key #2 + tok-new-2!
+    s3.expiredAccessKey = "ASIAOLDKEY0000000001";
+    s3.expectedAccessKey = "ASIANEWKEY0000000002";
+    s3.expectedSessionToken = "tok-new-2";
+
+    // S3Client must automatically force-refresh ECS credentials and succeed transparently!
+    client.putBytes("ecs-e2e/second.txt", "hello-ecs-2").get();
+    EXPECT_EQ(s3.objects["ecs-e2e/second.txt"], "hello-ecs-2");
+    EXPECT_EQ(provider->fetchCount(), 2u);
+    EXPECT_EQ(s3.authErrors, 0u);
+}
+
+TEST(BackupAwsCredentialsTest, AdversarialResilienceTmpfsStaleFallbackRetriesCoalescingAndHeadExpiry) {
+    MockAwsMetadataServer meta;
+    meta.sequence = {
+        {"ASIATMPFSKEY00000001", "secret-tmpfs-1", "tok-tmpfs-1", isoUtcOffsetSeconds(60)},    // expires in 60s
+        {"ASIATMPFSKEY00000002", "secret-tmpfs-2", "tok-tmpfs-2", isoUtcOffsetSeconds(3600)},  // fresh 1h lease
+    };
+    meta.expectedEcsPath = "/v1/pod-identity";
+    meta.expectedAuthHeader = "Bearer tmpfs-projected-jwt-token";
+    meta.start().get();
+    auto stopMeta = seastar::defer([&]() noexcept {
+        try {
+            meta.stop().get();
+        } catch (...) {}
+    });
+
+    // 1. Token file on real Linux tmpfs (/dev/shm) where O_DIRECT would fail with EINVAL!
+    const std::string shmDir = fs::exists("/dev/shm") ? "/dev/shm" : "/tmp";
+    const std::string tokPath =
+        shmDir + "/timestar_pod_id_tok_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    {
+        FILE* fp = ::fopen(tokPath.c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        const char* content = "Bearer tmpfs-projected-jwt-token\n";
+        ASSERT_EQ(::fwrite(content, 1, std::strlen(content), fp), std::strlen(content));
+        ::fclose(fp);
+    }
+    auto removeTok = seastar::defer([&]() noexcept {
+        std::error_code ec;
+        fs::remove(tokPath, ec);
+    });
+
+    // 2. Reject header injection & malformed relative URI
+    {
+        AwsCredentialsOptions badTokOpts;
+        badTokOpts.provider = "ecs";
+        badTokOpts.ecsFullUriOverride = meta.baseUrl() + "/v1/pod-identity";
+        badTokOpts.ecsAuthTokenOverride = "Bearer bad\r\nX-Injected: evil";
+        AwsCredentialsProvider badTokProvider(badTokOpts);
+        EXPECT_THROW(badTokProvider.getCredentials().get(), std::runtime_error);
+
+        AwsCredentialsOptions badRelOpts;
+        badRelOpts.provider = "ecs";
+        badRelOpts.ecsBaseUrl = meta.baseUrl();
+        badRelOpts.ecsRelativeUriOverride = "//evil.example.com/creds";
+        AwsCredentialsProvider badRelProvider(badRelOpts);
+        EXPECT_THROW(badRelProvider.getCredentials().get(), std::runtime_error);
+    }
+
+    // 3. Transient 503 retries succeed + tmpfs token file read succeeds
+    meta.failNextMetaWith503 = 2;
+    AwsCredentialsOptions opts;
+    opts.provider = "ecs";
+    opts.ecsFullUriOverride = meta.baseUrl() + "/v1/pod-identity";
+    opts.ecsAuthTokenFileOverride = tokPath;
+    opts.imdsDisabledOverride = true;
+    opts.metadataMaxRetries = 2;
+    auto provider = std::make_shared<AwsCredentialsProvider>(opts);
+
+    auto c1 = provider->getCredentials().get();
+    EXPECT_EQ(c1.accessKeyId, "ASIATMPFSKEY00000001");
+    EXPECT_EQ(c1.generation, 1u);
+    EXPECT_EQ(provider->fetchCount(), 1u);
+
+    // 4. Stale-while-valid resilience: cached key #1 is within the 5m refresh window (60s left),
+    //    metadata server suffers an outage (503 x 10) -> must keep returning unexpired key #1!
+    meta.failNextMetaWith503 = 10;
+    auto cStillValid = provider->getCredentials().get();
+    EXPECT_EQ(cStillValid.accessKeyId, "ASIATMPFSKEY00000001");
+    EXPECT_EQ(cStillValid.generation, 1u);
+    EXPECT_EQ(provider->fetchCount(), 1u);
+
+    // 5. Concurrent ExpiredToken coalescing (refreshIfStale): 4 parallel fibers fail with gen 1 ->
+    //    must coalesce into ONE metadata fetch to gen 2!
+    meta.failNextMetaWith503 = 0;
+    auto f1 = provider->refreshIfStale(c1.generation);
+    auto f2 = provider->refreshIfStale(c1.generation);
+    auto f3 = provider->refreshIfStale(c1.generation);
+    auto f4 = provider->refreshIfStale(c1.generation);
+    auto r1 = f1.get();
+    auto r2 = f2.get();
+    auto r3 = f3.get();
+    auto r4 = f4.get();
+    EXPECT_EQ(r1.accessKeyId, "ASIATMPFSKEY00000002");
+    EXPECT_EQ(r2.accessKeyId, "ASIATMPFSKEY00000002");
+    EXPECT_EQ(r3.accessKeyId, "ASIATMPFSKEY00000002");
+    EXPECT_EQ(r4.accessKeyId, "ASIATMPFSKEY00000002");
+    EXPECT_EQ(r1.generation, 2u);
+    EXPECT_EQ(provider->fetchCount(), 2u);
+
+    // 6. HEAD empty-body HTTP 400 ExpiredToken recovery end-to-end!
+    meta.sequence = {
+        {"ASIAHEADOLD000000001", "secret-head-1", "tok-head-1", isoUtcOffsetSeconds(3600)},
+        {"ASIAHEADNEW000000002", "secret-head-2", "tok-head-2", isoUtcOffsetSeconds(3600)},
+    };
+    meta.nextIdx = 0;
+
+    MockS3Server s3;
+    s3.objects["head-e2e/blob.bin"] = "immutable-data";
+    s3.expiredAccessKey = "ASIAHEADOLD000000001";
+    s3.expectedAccessKey = "ASIAHEADNEW000000002";
+    s3.expectedSessionToken = "tok-head-2";
+    s3.start().get();
+    auto stopS3 = seastar::defer([&]() noexcept {
+        try {
+            s3.stop().get();
+        } catch (...) {}
+    });
+
+    BackupS3Config cfg = s3.makeS3Config("head-e2e");
+    cfg.access_key_id.clear();
+    cfg.secret_access_key.clear();
+    cfg.session_token.clear();
+    cfg.credential_provider = "ecs";
+    cfg.max_retries = 0;
+
+    auto headProvider = std::make_shared<AwsCredentialsProvider>(opts);
+    S3Client client(cfg, nullptr, S3Client::kDefaultRequestTimeoutSec, S3Client::kDefaultStreamTimeoutSec,
+                    headProvider);
+    client.init().get();
+    auto closeClient = seastar::defer([&]() noexcept {
+        try {
+            client.close().get();
+        } catch (...) {}
+    });
+
+    // HEAD gets HTTP 400 with EMPTY body (RFC 9110) for ASIAHEADOLD000000001 -> must refresh to
+    // ASIAHEADNEW000000002 and return true!
+    bool exists = client.headObject("head-e2e/blob.bin").get();
+    EXPECT_TRUE(exists);
+    EXPECT_EQ(headProvider->fetchCount(), 2u);
+    EXPECT_EQ(s3.authErrors, 0u);
+}
+
+TEST(BackupAwsCredentialsTest, AutoImdsStaleWhileValidCooldownNullJsonAndSecretSafety) {
+    MockAwsMetadataServer meta;
+    meta.sequence = {
+        {"ASIAEC2AUTO000000001", "secret-ec2-1", "tok-ec2-1", isoUtcOffsetSeconds(60)},  // expires in 60s
+    };
+    meta.start().get();
+    auto stopMeta = seastar::defer([&]() noexcept {
+        try {
+            meta.stop().get();
+        } catch (...) {}
+    });
+
+    // 1. In "auto" mode on EC2, a transient IMDS outage during proactive refresh MUST NOT
+    //    downgrade valid cached credentials to anonymous, AND cooldown must prevent retry storms!
+    {
+        AwsCredentialsOptions opts;
+        opts.provider = "auto";
+        opts.imdsBaseUrl = meta.baseUrl();
+        opts.ecsRelativeUriOverride = "";
+        opts.ecsFullUriOverride = "";
+        opts.imdsDisabledOverride = false;
+        opts.metadataMaxRetries = 1;
+        opts.staleRetryCooldownSec = 30;
+
+        AwsCredentialsProvider provider(opts);
+        auto c1 = provider.getCredentials().get();
+        EXPECT_EQ(c1.accessKeyId, "ASIAEC2AUTO000000001");
+        EXPECT_TRUE(provider.supportsRefresh());
+        uint64_t tokenReqsAfterInit = meta.imdsTokenRequests;
+
+        // Simulate IMDSv2 outage while c1 is within 5m refresh window
+        meta.failNextMetaWith503 = 20;
+        for (int i = 0; i < 5; ++i) {
+            auto c = provider.getCredentials().get();
+            // Must keep returning unexpired EC2 creds — NEVER empty anonymous!
+            EXPECT_EQ(c.accessKeyId, "ASIAEC2AUTO000000001");
+        }
+        // Only ONE failed refresh burst (2 attempts) should have fired; the remaining 4 calls hit cooldown!
+        EXPECT_EQ(20 - meta.failNextMetaWith503, 2);
+        EXPECT_EQ(meta.imdsTokenRequests, tokenReqsAfterInit);
+    }
+
+    // 2. JSON null fields parse cleanly, and malformed JSON NEVER leaks SecretAccessKey in exception text!
+    {
+        meta.failNextMetaWith503 = 0;
+        meta.rawOverrideBody =
+            R"({"AccessKeyId":"AKIANULLTEST00000001","SecretAccessKey":"sec-null-ok","Token":null,"Expiration":null,"Code":null})";
+
+        AwsCredentialsOptions opts;
+        opts.provider = "ecs";
+        opts.ecsBaseUrl = meta.baseUrl();
+        opts.ecsRelativeUriOverride = meta.expectedEcsPath;
+        opts.imdsDisabledOverride = true;
+        opts.metadataMaxRetries = 0;
+
+        AwsCredentialsProvider nullProvider(opts);
+        auto creds = nullProvider.getCredentials().get();
+        EXPECT_EQ(creds.accessKeyId, "AKIANULLTEST00000001");
+        EXPECT_TRUE(creds.sessionToken.empty());
+        EXPECT_FALSE(creds.expiresAt.has_value());
+
+        // Malformed JSON containing a secret must NOT echo that secret in the thrown exception!
+        meta.rawOverrideBody =
+            R"({"AccessKeyId":"AKIA","SecretAccessKey":"SUPER_SECRET_VALUE_99999","Token": broken_json})";
+        AwsCredentialsProvider badJsonProvider(opts);
+        try {
+            (void)badJsonProvider.getCredentials().get();
+            FAIL() << "Expected JSON parse exception";
+        } catch (const std::exception& e) {
+            EXPECT_EQ(std::string(e.what()).find("SUPER_SECRET_VALUE_99999"), std::string::npos);
+        }
+        meta.rawOverrideBody.clear();
+    }
+
+    // 3. mergeS3Config isolates per-request static keys from global session_token and global ecs/imds provider,
+    //    and "auto" mode resolved to anonymous disables supportsRefresh().
+    {
+        BackupS3Config base;
+        base.bucket = "b";
+        base.access_key_id = "GLOBAL_KEY";
+        base.secret_access_key = "GLOBAL_SECRET";
+        base.credential_provider = "ecs";
+        base.session_token = "global-sts-token-must-not-leak";
+
+        S3RequestOverrides ov;
+        ov.access_key_id = "PER_REQ_KEY";
+        ov.secret_access_key = "PER_REQ_SECRET";
+        BackupS3Config merged = SnapshotManager::mergeS3Config(base, ov);
+        EXPECT_EQ(merged.credential_provider, "static");
+        EXPECT_TRUE(merged.session_token.empty());
+
+        // Partial override must clear the omitted half instead of mixing caller + global secrets!
+        S3RequestOverrides partialOv;
+        partialOv.access_key_id = "ONLY_KEY";
+        BackupS3Config partialMerged = SnapshotManager::mergeS3Config(base, partialOv);
+        EXPECT_EQ(partialMerged.access_key_id, "ONLY_KEY");
+        EXPECT_TRUE(partialMerged.secret_access_key.empty());
+        EXPECT_TRUE(partialMerged.session_token.empty());
+
+        // TOML config with credential_provider="static" and keys supplied later via env must pass validate()!
+        TimestarConfig staticTomlCfg;
+        staticTomlCfg.backup.s3.bucket = "prod-bucket";
+        staticTomlCfg.backup.s3.credential_provider = "static";
+        EXPECT_TRUE(staticTomlCfg.validate().empty());
+
+        // Unchanged credentials returned inside refresh buffer must arm cooldown (no metadata storm!)
+        meta.failNextMetaWith503 = 0;
+        meta.sequence = {
+            {"ASIASAMEKEY000000001", "secret-same-1", "tok-same-1", isoUtcOffsetSeconds(60)},
+        };
+        meta.nextIdx = 0;
+        AwsCredentialsOptions sameOpts;
+        sameOpts.provider = "ecs";
+        sameOpts.ecsBaseUrl = meta.baseUrl();
+        sameOpts.ecsRelativeUriOverride = meta.expectedEcsPath;
+        sameOpts.imdsDisabledOverride = true;
+        sameOpts.staleRetryCooldownSec = 30;
+        AwsCredentialsProvider sameProvider(sameOpts);
+        for (int i = 0; i < 5; ++i) {
+            auto c = sameProvider.getCredentials().get();
+            EXPECT_EQ(c.accessKeyId, "ASIASAMEKEY000000001");
+        }
+        // 1 initial fetch + 1 proactive check that saw unchanged creds and armed 30s cooldown (NOT 5!)
+        EXPECT_EQ(sameProvider.fetchCount(), 2u);
+
+        // Empty AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE must error instead of sending unauthenticated request
+        const std::string emptyTokDir = makeUniqueTempDir("empty_tok");
+        auto cleanEmptyTok = seastar::defer([&]() noexcept {
+            std::error_code ec;
+            fs::remove_all(emptyTokDir, ec);
+        });
+        const std::string emptyTokPath = emptyTokDir + "/empty.jwt";
+        writeFileAtomicDma(emptyTokPath, "   \n").get();
+        AwsCredentialsOptions emptyTokOpts;
+        emptyTokOpts.provider = "ecs";
+        emptyTokOpts.ecsFullUriOverride = meta.baseUrl() + meta.expectedEcsPath;
+        emptyTokOpts.ecsAuthTokenFileOverride = emptyTokPath;
+        emptyTokOpts.imdsDisabledOverride = true;
+        emptyTokOpts.metadataMaxRetries = 0;
+        AwsCredentialsProvider emptyTokProvider(emptyTokOpts);
+        EXPECT_THROW(emptyTokProvider.getCredentials().get(), std::runtime_error);
+
+        AwsCredentialsOptions anonAuto;
+        anonAuto.provider = "auto";
+        anonAuto.ecsRelativeUriOverride = "";
+        anonAuto.ecsFullUriOverride = "";
+        anonAuto.imdsDisabledOverride = true;
+        AwsCredentialsProvider anonProvider(anonAuto);
+        auto emptyCreds = anonProvider.getCredentials().get();
+        EXPECT_TRUE(emptyCreds.empty());
+        EXPECT_FALSE(anonProvider.supportsRefresh());
+    }
+
+    // 4. Blackholed TCP connect respects timeout / abort_source promptly (never hangs 127s on tcp_syn_retries)
+    {
+        seastar::abort_source ab;
+        AwsCredentialsOptions bhOpts;
+        bhOpts.provider = "imds";
+        // RFC 5737 TEST-NET-1 blackhole address; timer must cancel in-flight connect within ~300ms
+        bhOpts.imdsBaseUrl = "http://192.0.2.1:81";
+        bhOpts.imdsDisabledOverride = false;
+        bhOpts.imdsTimeoutMs = 250;
+        bhOpts.metadataMaxRetries = 0;
+
+        AwsCredentialsProvider bhProvider(bhOpts, &ab);
+        auto t0 = std::chrono::steady_clock::now();
+        EXPECT_THROW(bhProvider.getCredentials().get(), std::exception);
+        auto elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_LT(elapsedMs, 2000.0);
+    }
 }

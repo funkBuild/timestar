@@ -66,6 +66,7 @@ struct S3RequestOverrides {
     std::optional<std::string> access_key_id;
     std::optional<std::string> secret_access_key;
     std::optional<std::string> session_token;
+    std::optional<std::string> credential_provider;
     std::optional<bool> path_style;
     std::optional<bool> verify_tls;
     std::optional<uint32_t> max_concurrency;
@@ -188,6 +189,8 @@ private:
 
     seastar::future<> runScheduledBackupOnce();
 
+    std::shared_ptr<AwsCredentialsProvider> resolveCredentialsProvider(const BackupS3Config& s3Cfg);
+
     void pruneJobsHistory() noexcept;
     seastar::future<> pruneOldLocalSnapshots(uint32_t retainCount);
     seastar::future<std::optional<SnapshotManifest>> readLocalManifest(const std::string& snapshotDir) const;
@@ -202,7 +205,17 @@ private:
     bool activeJob_ = false;
     std::string activeSnapshotId_;
     bool stopping_ = false;
+    struct CachedCredsKey {
+        std::string provider;
+        std::string accessKeyId;
+        std::string secretAccessKey;
+        std::string sessionToken;
+        bool operator==(const CachedCredsKey&) const = default;
+    };
+
     seastar::abort_source shutdownAbort_;
+    std::shared_ptr<AwsCredentialsProvider> cachedCredsProvider_;
+    std::optional<CachedCredsKey> cachedCredsKey_;
     std::map<std::string, SnapshotJobStatus> jobs_;
     // Cache of "<bucket>|<endpoint>|<key>" blobs already confirmed in S3 during this process.
     std::unordered_set<std::string> knownRemoteBlobs_;

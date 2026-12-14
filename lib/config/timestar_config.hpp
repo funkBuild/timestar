@@ -312,7 +312,10 @@ struct BackupS3Config {
     std::string access_key_id;
     std::string secret_access_key;
     std::string session_token;  // Optional STS temporary session token
-    bool path_style = false;    // Auto-enabled when endpoint is set or bucket has dots over HTTPS
+    // Credential resolution mode: "auto" (static -> ECS/Pod Identity -> EC2 IMDSv2 -> anonymous),
+    // "static", "ecs", "imds", or "anonymous".
+    std::string credential_provider = "auto";
+    bool path_style = false;  // Auto-enabled when endpoint is set or bucket has dots over HTTPS
     bool verify_tls = true;
     uint32_t max_concurrency = 4;
     uint32_t max_retries = 4;
@@ -497,12 +500,12 @@ struct glz::meta<timestar::DocStoreConfig> {
 template <>
 struct glz::meta<timestar::BackupS3Config> {
     using T = timestar::BackupS3Config;
-    static constexpr auto value =
-        object("bucket", &T::bucket, "prefix", &T::prefix, "region", &T::region, "endpoint", &T::endpoint,
-               "access_key_id", &T::access_key_id, "secret_access_key", &T::secret_access_key, "session_token",
-               &T::session_token, "path_style", &T::path_style, "verify_tls", &T::verify_tls, "max_concurrency",
-               &T::max_concurrency, "max_retries", &T::max_retries, "multipart_threshold_bytes",
-               &T::multipart_threshold_bytes, "multipart_part_bytes", &T::multipart_part_bytes);
+    static constexpr auto value = object(
+        "bucket", &T::bucket, "prefix", &T::prefix, "region", &T::region, "endpoint", &T::endpoint, "access_key_id",
+        &T::access_key_id, "secret_access_key", &T::secret_access_key, "session_token", &T::session_token,
+        "credential_provider", &T::credential_provider, "path_style", &T::path_style, "verify_tls", &T::verify_tls,
+        "max_concurrency", &T::max_concurrency, "max_retries", &T::max_retries, "multipart_threshold_bytes",
+        &T::multipart_threshold_bytes, "multipart_part_bytes", &T::multipart_part_bytes);
 };
 
 template <>

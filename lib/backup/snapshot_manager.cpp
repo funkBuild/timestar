@@ -181,12 +181,24 @@ BackupS3Config SnapshotManager::mergeS3Config(const BackupS3Config& base,
         merged.region = *ov.region;
     if (ov.endpoint)
         merged.endpoint = *ov.endpoint;
-    if (ov.access_key_id)
-        merged.access_key_id = *ov.access_key_id;
-    if (ov.secret_access_key)
-        merged.secret_access_key = *ov.secret_access_key;
-    if (ov.session_token)
+    const bool overrodeStaticKeys = ov.access_key_id.has_value() || ov.secret_access_key.has_value();
+    if (overrodeStaticKeys) {
+        // Never mix a caller-supplied half-key with global credentials or a global STS token.
+        merged.access_key_id = ov.access_key_id.value_or(std::string{});
+        merged.secret_access_key = ov.secret_access_key.value_or(std::string{});
+    }
+    if (ov.session_token) {
         merged.session_token = *ov.session_token;
+    } else if (overrodeStaticKeys) {
+        merged.session_token.clear();
+    }
+    if (ov.credential_provider) {
+        merged.credential_provider = *ov.credential_provider;
+    } else if (overrodeStaticKeys && !merged.access_key_id.empty() && !merged.secret_access_key.empty()) {
+        // If the caller supplied explicit static keys without overriding credential_provider,
+        // use those keys rather than silently signing with global ECS/IMDS IAM credentials.
+        merged.credential_provider = "static";
+    }
     if (ov.path_style)
         merged.path_style = *ov.path_style;
     if (ov.verify_tls)
@@ -325,6 +337,14 @@ seastar::future<SnapshotJobStatus> SnapshotManager::createSnapshot(const CreateS
         }
         if (s3Cfg.access_key_id.empty() && !s3Cfg.secret_access_key.empty()) {
             throw std::invalid_argument("s3.access_key_id must be provided with s3.secret_access_key");
+        }
+        if (!isValidCredentialProviderName(s3Cfg.credential_provider)) {
+            throw std::invalid_argument("Invalid s3.credential_provider '" + s3Cfg.credential_provider +
+                                        "' (expected 'auto', 'static', 'ecs', 'imds', or 'anonymous')");
+        }
+        if (s3Cfg.credential_provider == "static" && (s3Cfg.access_key_id.empty() || s3Cfg.secret_access_key.empty())) {
+            throw std::invalid_argument(
+                "s3.credential_provider='static' requires both s3.access_key_id and s3.secret_access_key");
         }
         // Validate endpoint URL eagerly before touching disk.
         (void)resolveS3Endpoint(s3Cfg);
@@ -634,6 +654,39 @@ seastar::future<> SnapshotManager::uploadSnapshotToS3(std::string snapshotId, st
         });
 }
 
+std::shared_ptr<AwsCredentialsProvider> SnapshotManager::resolveCredentialsProvider(const BackupS3Config& s3Cfg) {
+    // Reuse a cached provider across scheduled/manual snapshots whenever the credential
+    // configuration matches exactly (so ECS/IMDS temporary credentials stay warm across snapshots).
+    CachedCredsKey key{
+        .provider = s3Cfg.credential_provider,
+        .accessKeyId = s3Cfg.access_key_id,
+        .secretAccessKey = s3Cfg.secret_access_key,
+        .sessionToken = s3Cfg.session_token,
+    };
+    if (cachedCredsProvider_ && cachedCredsKey_.has_value() && *cachedCredsKey_ == key) {
+        return cachedCredsProvider_;
+    }
+
+    AwsCredentialsOptions opts;
+    opts.provider = s3Cfg.credential_provider;
+    opts.staticAccessKeyId = s3Cfg.access_key_id;
+    opts.staticSecretAccessKey = s3Cfg.secret_access_key;
+    opts.staticSessionToken = s3Cfg.session_token;
+    // Always verify TLS on HTTPS credential endpoints even if the S3 endpoint uses self-signed certs.
+    opts.verifyTls = true;
+    auto provider = std::make_shared<AwsCredentialsProvider>(std::move(opts), &shutdownAbort_);
+
+    // Only cache when matching the global default config so one-off per-request overrides
+    // don't evict the scheduled backup credential cache.
+    const auto& globalS3 = timestar::config().backup.s3;
+    if (s3Cfg.credential_provider == globalS3.credential_provider && s3Cfg.access_key_id == globalS3.access_key_id &&
+        s3Cfg.secret_access_key == globalS3.secret_access_key && s3Cfg.session_token == globalS3.session_token) {
+        cachedCredsProvider_ = provider;
+        cachedCredsKey_ = std::move(key);
+    }
+    return provider;
+}
+
 seastar::future<> SnapshotManager::uploadSnapshotToS3Impl(std::string snapshotId, std::string snapshotDir,
                                                           SnapshotManifest manifest, BackupS3Config s3Cfg,
                                                           bool deleteLocal) {
@@ -641,7 +694,9 @@ seastar::future<> SnapshotManager::uploadSnapshotToS3Impl(std::string snapshotId
     job.state = "uploading";
     job.s3_bucket = s3Cfg.bucket;
 
-    S3Client client(s3Cfg, &shutdownAbort_);
+    auto credsProvider = resolveCredentialsProvider(s3Cfg);
+    S3Client client(s3Cfg, &shutdownAbort_, S3Client::kDefaultRequestTimeoutSec, S3Client::kDefaultStreamTimeoutSec,
+                    std::move(credsProvider));
     bool clientInited = false;
     std::exception_ptr uploadEx;
 
@@ -817,7 +872,8 @@ seastar::future<std::vector<SnapshotJobStatus>> SnapshotManager::listSnapshots(
         if (s3Cfg.bucket.empty()) {
             throw std::invalid_argument("Remote snapshot listing requested but no S3 bucket configured");
         }
-        S3Client client(s3Cfg, &shutdownAbort_);
+        S3Client client(s3Cfg, &shutdownAbort_, S3Client::kDefaultRequestTimeoutSec, S3Client::kDefaultStreamTimeoutSec,
+                        resolveCredentialsProvider(s3Cfg));
         co_await client.init();
         std::exception_ptr ex;
         try {
@@ -917,7 +973,8 @@ seastar::future<bool> SnapshotManager::deleteSnapshot(const std::string& snapsho
         if (s3Cfg.bucket.empty()) {
             throw std::invalid_argument("Remote snapshot delete requested but no S3 bucket configured");
         }
-        S3Client client(s3Cfg, &shutdownAbort_);
+        S3Client client(s3Cfg, &shutdownAbort_, S3Client::kDefaultRequestTimeoutSec, S3Client::kDefaultStreamTimeoutSec,
+                        resolveCredentialsProvider(s3Cfg));
         co_await client.init();
         std::exception_ptr ex;
         try {
