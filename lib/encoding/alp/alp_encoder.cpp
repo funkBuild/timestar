@@ -259,10 +259,14 @@ struct ALPScratchBuffers {
     std::vector<int64_t> encoded;
     std::vector<uint16_t> exc_positions;
     std::vector<uint64_t> exc_values;
+    timestar::alp::ALPRDBlockResult rd;
     ALPScratchBuffers() {
         encoded.reserve(timestar::alp::ALP_VECTOR_SIZE);
         exc_positions.reserve(timestar::alp::ALP_VECTOR_SIZE);
         exc_values.reserve(timestar::alp::ALP_VECTOR_SIZE);
+        rd.left_indices.reserve(timestar::alp::ALP_VECTOR_SIZE);
+        rd.right_parts.reserve(timestar::alp::ALP_VECTOR_SIZE);
+        rd.dictionary.reserve(timestar::alp::ALP_RD_MAX_DICT_SIZE);
     }
 };
 
@@ -285,32 +289,29 @@ uint8_t requiredBitWidth(int64_t min_val, int64_t max_val) {
 }  // anonymous namespace
 
 CompressedBuffer ALPEncoder::encode(std::span<const double> values) {
-    // Delegate to encodeInto() to avoid maintaining two near-identical ~300-line
-    // encoding implementations. The AlignedBuffer→CompressedBuffer conversion
-    // copies the raw words, negligible compared to the encoding work.
-    AlignedBuffer aligned;
+    // Reuse a thread-local AlignedBuffer so repeated encode() calls avoid
+    // per-call mmap/page-fault/munmap churn for multi-MB outputs.
+    static thread_local AlignedBuffer aligned;
+    aligned.clear();
     encodeInto(values, aligned);
 
     CompressedBuffer buffer;
     const size_t numBytes = aligned.size();
     if (numBytes > 0) {
-        // Bulk-copy AlignedBuffer's raw bytes into the word vector in one
-        // memcpy (zero-padded tail word). The old word-by-word write<64>()
-        // loop cost ~5ms per 1M values — comparable to the encode itself.
-        // Range-assign copies the full words in a single pass with no
-        // preparatory zero-fill (assign(n, 0) memset several MB per call);
-        // only a partial tail word needs explicit zero padding.
-        // CompressedBuffer::size() derives from data.size(), and consumers
-        // read via CompressedSlice / serialize the bytes, so filling `data`
-        // directly is equivalent.
         const size_t fullWords = numBytes / 8;
         const uint64_t* words = reinterpret_cast<const uint64_t*>(aligned.data.data());
+        const size_t totalWords = fullWords + ((numBytes % 8 != 0) ? 1 : 0);
+        buffer.data.reserve(totalWords);
         buffer.data.assign(words, words + fullWords);
         if (numBytes % 8 != 0) {
             uint64_t last = 0;
             std::memcpy(&last, aligned.data.data() + fullWords * 8, numBytes % 8);
             buffer.data.push_back(last);
         }
+    }
+    constexpr size_t kMaxRetainedScratch = 32 * 1024 * 1024;
+    if (aligned.capacity() > kMaxRetainedScratch) {
+        aligned = AlignedBuffer{};
     }
     return buffer;
 }
@@ -398,9 +399,8 @@ size_t ALPEncoder::encodeInto(std::span<const double> values, AlignedBuffer& tar
 
     const size_t first_block_count = std::min(total_values, timestar::alp::ALP_VECTOR_SIZE);
 
-    // ALP_RD state. Usually only touched in the ALP_RD branch below; the size
-    // check may fill it early for the first block, which that branch reuses.
-    timestar::alp::ALPRDBlockResult rd;
+    // ALP_RD state reused from thread-local scratch (avoids 5 vector allocs/frees per call).
+    timestar::alp::ALPRDBlockResult& rd = scratch.rd;
     std::optional<uint8_t> rd_right_bits;
     bool rd_first_block_ready = false;
 

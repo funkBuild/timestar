@@ -181,23 +181,31 @@ void JsonAttentionBitmap(const uint8_t* HWY_RESTRICT data, size_t len, uint64_t*
     }
 }
 
-bool FindSubstring(const uint8_t* HWY_RESTRICT haystack, size_t hlen, const uint8_t* HWY_RESTRICT needle, size_t nlen) {
+size_t FindSubstringPos(const uint8_t* HWY_RESTRICT haystack, size_t hlen, const uint8_t* HWY_RESTRICT needle,
+                        size_t nlen) {
+    constexpr size_t kNpos = ~size_t{0};
     if (nlen == 0) {
-        return true;
+        return 0;
     }
     if (nlen > hlen) {
-        return false;
+        return kNpos;
     }
     if (nlen == 1) {
-        return std::memchr(haystack, needle[0], hlen) != nullptr;
+        const void* p = std::memchr(haystack, needle[0], hlen);
+        return p ? static_cast<size_t>(static_cast<const uint8_t*>(p) - haystack) : kNpos;
     }
 
     // Pick two discriminating offsets inside the needle. JSON needles almost
-    // always begin and end with '"' (e.g. `"objectId":"valve-3"`), which is
-    // very frequent in JSON; stepping inward by one avoids '"' on both ends
-    // and cuts false-positive memcmp checks to near zero.
+    // always begin with '"' and end with '"' or '":', which are frequent in
+    // JSON; stepping inward avoids those punctuation bytes and cuts
+    // false-positive memcmp checks to near zero.
     const size_t idx1 = (needle[0] == '"' && nlen >= 3) ? 1 : 0;
-    size_t idx2 = (needle[nlen - 1] == '"' && nlen >= 4) ? nlen - 2 : nlen - 1;
+    size_t idx2 = nlen - 1;
+    if (needle[nlen - 1] == '"' && nlen >= 4) {
+        idx2 = nlen - 2;
+    } else if (needle[nlen - 1] == ':' && nlen >= 5 && needle[nlen - 2] == '"') {
+        idx2 = nlen - 3;
+    }
     if (idx2 == idx1) {
         idx2 = nlen - 1;
     }
@@ -220,7 +228,7 @@ bool FindSubstring(const uint8_t* HWY_RESTRICT haystack, size_t hlen, const uint
             while (bits != 0) {
                 const size_t pos = i + static_cast<size_t>(std::countr_zero(bits));
                 if (std::memcmp(haystack + pos, needle, nlen) == 0) {
-                    return true;
+                    return pos;
                 }
                 bits &= bits - 1;
             }
@@ -230,10 +238,42 @@ bool FindSubstring(const uint8_t* HWY_RESTRICT haystack, size_t hlen, const uint
     for (; i < limit; ++i) {
         if (haystack[i + idx1] == c1 && haystack[i + idx2] == c2 &&
             std::memcmp(haystack + i, needle, nlen) == 0) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return kNpos;
+}
+
+bool IsBase64Body(const uint8_t* HWY_RESTRICT data, size_t len) {
+    const ByteTag d;
+    const size_t N = hn::Lanes(d);
+    const auto v0x20 = hn::Set(d, uint8_t{0x20});
+    const auto va = hn::Set(d, uint8_t{'a'});
+    const auto v26 = hn::Set(d, uint8_t{26});
+    const auto v0 = hn::Set(d, uint8_t{'0'});
+    const auto v10 = hn::Set(d, uint8_t{10});
+    const auto vPlus = hn::Set(d, uint8_t{'+'});
+    const auto vSlash = hn::Set(d, uint8_t{'/'});
+
+    size_t i = 0;
+    for (; i + N <= len; i += N) {
+        const auto v = hn::LoadU(d, data + i);
+        const auto isAlpha = hn::Lt(hn::Sub(hn::Or(v, v0x20), va), v26);
+        const auto isDigit = hn::Lt(hn::Sub(v, v0), v10);
+        const auto isSym = hn::Or(hn::Eq(v, vPlus), hn::Eq(v, vSlash));
+        if (!hn::AllTrue(d, hn::Or(hn::Or(isAlpha, isDigit), isSym))) {
+            return false;
+        }
+    }
+    for (; i < len; ++i) {
+        const uint8_t c = data[i];
+        const bool ok = (static_cast<uint8_t>((c | 0x20u) - 'a') < 26u) ||
+                        (static_cast<uint8_t>(c - '0') < 10u) || c == '+' || c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace HWY_NAMESPACE
@@ -252,7 +292,8 @@ namespace simd {
 
 HWY_EXPORT(SkipJsonContainer);
 HWY_EXPORT(JsonAttentionBitmap);
-HWY_EXPORT(FindSubstring);
+HWY_EXPORT(FindSubstringPos);
+HWY_EXPORT(IsBase64Body);
 
 size_t skipJsonContainer(const char* data, size_t len) {
     return HWY_DYNAMIC_DISPATCH(SkipJsonContainer)(reinterpret_cast<const uint8_t*>(data), len);
@@ -262,9 +303,17 @@ void jsonAttentionBitmap(const char* data, size_t len, uint64_t* out) {
     HWY_DYNAMIC_DISPATCH(JsonAttentionBitmap)(reinterpret_cast<const uint8_t*>(data), len, out);
 }
 
+size_t findSubstringPos(const char* haystack, size_t haystackLen, const char* needle, size_t needleLen) {
+    return HWY_DYNAMIC_DISPATCH(FindSubstringPos)(reinterpret_cast<const uint8_t*>(haystack), haystackLen,
+                                                  reinterpret_cast<const uint8_t*>(needle), needleLen);
+}
+
 bool findSubstring(const char* haystack, size_t haystackLen, const char* needle, size_t needleLen) {
-    return HWY_DYNAMIC_DISPATCH(FindSubstring)(reinterpret_cast<const uint8_t*>(haystack), haystackLen,
-                                               reinterpret_cast<const uint8_t*>(needle), needleLen);
+    return findSubstringPos(haystack, haystackLen, needle, needleLen) != ~size_t{0};
+}
+
+bool isBase64Body(const char* data, size_t len) {
+    return HWY_DYNAMIC_DISPATCH(IsBase64Body)(reinterpret_cast<const uint8_t*>(data), len);
 }
 
 }  // namespace simd

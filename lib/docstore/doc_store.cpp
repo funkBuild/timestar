@@ -358,14 +358,16 @@ seastar::future<WriteResult> DocStore::put(ItemAddr addr, ValueFormat format, st
         if (lsm_.tryGetView(tlKey, rawVal, rawFound)) {
             std::string canonical;
             if (format == ValueFormat::JsonDoc && !isCanonicalJson(payload)) {
-                Json doc;
-                if (auto err = parseJson(payload, doc)) {
-                    WriteResult result;
-                    result.status = Status::BadRequest;
-                    result.error = "Invalid JSON: " + *err;
-                    return seastar::make_ready_future<WriteResult>(std::move(result));
+                if (!canonicalizeJson(payload, canonical)) {
+                    Json doc;
+                    if (auto err = parseJson(payload, doc)) {
+                        WriteResult result;
+                        result.status = Status::BadRequest;
+                        result.error = "Invalid JSON: " + *err;
+                        return seastar::make_ready_future<WriteResult>(std::move(result));
+                    }
+                    canonical = writeJson(doc);
                 }
-                canonical = writeJson(doc);
                 payload = canonical;
             }
             std::optional<ValueView> prev = rawFound ? decodeValue(rawVal) : std::nullopt;
@@ -421,15 +423,16 @@ seastar::future<WriteResult> DocStore::putSlow(ItemAddr addr, ValueFormat format
     WriteResult result;
     std::string canonical;
     if (format == ValueFormat::JsonDoc && !isCanonicalJson(payload)) {
-        // Not already in canonical form (see doc_canonical.hpp): parse and
-        // rewrite, which is also what decides whether it is JSON at all.
-        Json doc;
-        if (auto err = parseJson(payload, doc)) {
-            result.status = Status::BadRequest;
-            result.error = "Invalid JSON: " + *err;
-            co_return result;
+        // Try single-pass streaming canonicalisation before building a full DOM.
+        if (!canonicalizeJson(payload, canonical)) {
+            Json doc;
+            if (auto err = parseJson(payload, doc)) {
+                result.status = Status::BadRequest;
+                result.error = "Invalid JSON: " + *err;
+                co_return result;
+            }
+            canonical = writeJson(doc);
         }
-        canonical = writeJson(doc);
         payload = canonical;
     }
 
@@ -1212,11 +1215,27 @@ seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, s
         return failReady(Status::BadRequest, std::move(*err));
     }
 
-    // Zero-coroutine fast path for canonical single-document insert when the
-    // collection partition is uncontended and LSM lookup hits cache/memtable.
+    // Zero-coroutine fast path for canonical (or single-pass canonicalised)
+    // single-document insert when the partition is uncontended and LSM lookup
+    // hits cache/memtable. For multi-doc bodies, pass the already-split spans
+    // into insertDocumentsSlow so the body is never scanned twice.
     static thread_local std::vector<std::string_view> tlSpans;
+    static thread_local std::string tlCanonArena;
+    static thread_local std::vector<std::pair<uint32_t, uint32_t>> tlCanonSpans;
     tlSpans.clear();
-    if (splitCanonicalInsertBody(body, tlSpans) && tlSpans.size() == 1) {
+    bool bodySplit = splitCanonicalInsertBody(body, tlSpans);
+    bool usedCanonArena = false;
+    if (!bodySplit) {
+        if (splitAndCanonicalizeInsertBody(body, tlCanonArena, tlCanonSpans)) {
+            bodySplit = true;
+            usedCanonArena = true;
+            tlSpans.reserve(tlCanonSpans.size());
+            for (const auto& [off, len] : tlCanonSpans) {
+                tlSpans.emplace_back(tlCanonArena.data() + off, len);
+            }
+        }
+    }
+    if (bodySplit && tlSpans.size() == 1) {
         static const std::vector<std::string> kIdPath = {"\"id\""};
         const std::string_view span = tlSpans[0];
         const raw::Value idValue = raw::lookup(span, kIdPath);
@@ -1324,11 +1343,23 @@ seastar::future<DocWriteResult> DocStore::insertDocuments(std::string_view ns, s
             }
         }
     }
-    return insertDocumentsSlow(ns, collection, body);
+    if (bodySplit) {
+        if (usedCanonArena) {
+            std::string arena = std::move(tlCanonArena);
+            tlCanonArena.clear();
+            auto arenaSpans = std::move(tlCanonSpans);
+            tlCanonSpans.clear();
+            return insertDocumentsSlow(ns, collection, body, true, {}, std::move(arena), std::move(arenaSpans));
+        }
+        return insertDocumentsSlow(ns, collection, body, true, tlSpans);
+    }
+    return insertDocumentsSlow(ns, collection, body, true);
 }
 
-seastar::future<DocWriteResult> DocStore::insertDocumentsSlow(std::string_view ns, std::string_view collection,
-                                                              std::string_view body) {
+seastar::future<DocWriteResult> DocStore::insertDocumentsSlow(
+    std::string_view ns, std::string_view collection, std::string_view body, bool preSplit,
+    std::vector<std::string_view> preSpans, std::string preArena,
+    std::vector<std::pair<uint32_t, uint32_t>> preArenaSpans) {
     DocWriteResult result;
     auto fail = [&](Status status, std::string message) {
         result.status = status;
@@ -1338,8 +1369,8 @@ seastar::future<DocWriteResult> DocStore::insertDocumentsSlow(std::string_view n
         return result;
     };
     // Each document as it will be stored: its id and its canonical text. The
-    // text is a view into the request body when the fast route applies, and
-    // owned otherwise (or when an id had to be added).
+    // text is a view into the request body (or preArena) when the fast route
+    // applies, and owned otherwise (or when an id had to be added).
     struct Pending {
         std::string id;
         std::string_view span;
@@ -1350,13 +1381,26 @@ seastar::future<DocWriteResult> DocStore::insertDocumentsSlow(std::string_view n
     std::vector<Pending> pending;
     const auto maxItem = timestar::config().docstore.max_item_bytes;
 
-    // Fast route: a body that is already canonical (what JSON.stringify sends)
-    // is checked in one pass and its documents are stored as they arrived —
-    // nothing is parsed into a DOM and nothing is written back out. Anything
-    // the check is not sure of takes the general route below, which is the
-    // definition of what an insert stores. FastInsertRouteStoresWhatTheGeneralRouteWould.
+    // Fast route: a body that is already canonical (or streaming-canonicalised
+    // into preArena) is checked in one pass and its documents are stored without
+    // building a DOM. Anything the check is not sure of takes the general route
+    // below, which is the definition of what an insert stores.
     std::vector<std::string_view> spans;
-    bool fastRoute = splitCanonicalInsertBody(body, spans);
+    bool fastRoute = false;
+    if (preSplit) {
+        if (!preArenaSpans.empty()) {
+            spans.reserve(preArenaSpans.size());
+            for (const auto& [off, len] : preArenaSpans) {
+                spans.emplace_back(preArena.data() + off, len);
+            }
+            fastRoute = true;
+        } else if (!preSpans.empty()) {
+            spans = std::move(preSpans);
+            fastRoute = true;
+        }
+    } else {
+        fastRoute = splitCanonicalInsertBody(body, spans);
+    }
     if (fastRoute) {
         static const std::vector<std::string> kIdPath = {"\"id\""};
         pending.reserve(spans.size());

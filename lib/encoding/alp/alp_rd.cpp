@@ -141,15 +141,25 @@ void ALPRD::encodeBlock(const double* values, size_t count, uint8_t right_bit_co
 
     uint64_t right_min = ~0ULL;
     uint64_t right_max = 0;
+    uint64_t* const right_out = result.right_parts.data();
+
+    uint64_t prev_left = 0;
+    size_t prev_slot = 0;
+    bool have_prev = false;
 
     for (size_t i = 0; i < count; ++i) {
         const uint64_t bits = std::bit_cast<uint64_t>(values[i]);
         const uint64_t right = bits & right_mask;
-        result.right_parts[i] = right;
+        right_out[i] = right;
         right_min = (right < right_min) ? right : right_min;
         right_max = (right > right_max) ? right : right_max;
 
         const uint64_t left = bits >> right_bit_count;
+        if (have_prev && left == prev_left) [[likely]] {
+            ++h_cnt[prev_slot];
+            slot_of[i] = static_cast<uint8_t>(prev_slot);
+            continue;
+        }
         size_t slot = (left * 0x9E3779B97F4A7C15ULL) >> 56;
         while (true) {
             if (h_cnt[slot] == 0) {
@@ -171,6 +181,9 @@ void ALPRD::encodeBlock(const double* values, size_t count, uint8_t right_bit_co
         if (!small_table_ok) {
             break;
         }
+        prev_left = left;
+        prev_slot = slot;
+        have_prev = true;
         slot_of[i] = static_cast<uint8_t>(slot);
     }
 
@@ -259,6 +272,11 @@ void ALPRD::encodeBlock(const double* values, size_t count, uint8_t right_bit_co
 
     // Pass 2: emit dictionary indices / exceptions.
     if (small_table_ok) {
+        // When every value shares the single dictionary entry, left_bw == 0 and
+        // there are zero exceptions — callers never read left_indices when left_bw == 0.
+        if (distinct <= 1) {
+            return;
+        }
         // Map each hash-table slot to its dictionary index (0xFF = exception).
         uint8_t remap[kHashSlots];
         std::memset(remap, 0xFF, sizeof(remap));

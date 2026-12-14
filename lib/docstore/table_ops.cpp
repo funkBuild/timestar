@@ -392,6 +392,7 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
         result.noSuchTable = pages[0].noSuchTable;
         result.entries = std::move(pages[0].entries);
         result.itemArena = std::move(pages[0].itemArena);
+        result.orderArena = std::move(pages[0].orderArena);
         result.scannedCount = pages[0].scannedCount;
         result.lastOrder = std::move(pages[0].lastOrder);
         result.truncated = pages[0].more;
@@ -412,7 +413,7 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
         total += page.entries.size();
         arenaBytes += page.itemArena.size();
         if (page.more && !page.entries.empty()) {
-            const std::string_view last = page.entries.back().order;
+            const std::string_view last = page.orderOf(page.entries.back());
             if (!anyMore || (request.reverse ? last > bound : last < bound)) {
                 bound = last;
             }
@@ -423,16 +424,17 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
     struct MergedRef {
         const ReadPage* page;
         ReadEntry* entry;
+        std::string_view order;
     };
     std::vector<MergedRef> merged;
     merged.reserve(total);
     for (auto& page : pages) {
         for (auto& entry : page.entries) {
-            merged.push_back({&page, &entry});
+            merged.push_back({&page, &entry, page.orderOf(entry)});
         }
     }
     std::sort(merged.begin(), merged.end(), [reverse = request.reverse](const MergedRef& a, const MergedRef& b) {
-        return reverse ? a.entry->order > b.entry->order : a.entry->order < b.entry->order;
+        return reverse ? a.order > b.order : a.order < b.order;
     });
 
     result.entries.reserve(request.limit ? static_cast<size_t>(std::min<uint64_t>(request.limit, merged.size()))
@@ -442,20 +444,23 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
     }
     uint64_t evaluated = 0;
     uint64_t bytes = 0;
+    std::string_view lastMergedOrder;
     for (const MergedRef& ref : merged) {
         ReadEntry* entry = ref.entry;
-        if (anyMore &&
-            (request.reverse ? std::string_view(entry->order) < bound : std::string_view(entry->order) > bound)) {
+        if (anyMore && (request.reverse ? ref.order < bound : ref.order > bound)) {
             break;
         }
         ++evaluated;
         bytes += entry->bytes;
+        lastMergedOrder = ref.order;
         if (entry->itemLen > 0) {
             const std::string_view payload = ref.page->itemOf(*entry);
             entry->itemOffset = static_cast<uint32_t>(result.itemArena.size());
             result.itemArena.append(payload);
         }
-        result.entries.push_back(std::move(*entry));
+        entry->orderOffset = 0;
+        entry->orderLen = 0;
+        result.entries.push_back(*entry);
         if ((request.limit && evaluated >= request.limit) || bytes >= request.maxBytes) {
             result.truncated = true;
             break;
@@ -465,8 +470,8 @@ seastar::future<ReadResult> TableOps::read(const ReadPlan& plan) {
         result.truncated = true;
     }
     result.scannedCount = evaluated;
-    if (result.truncated && !result.entries.empty()) {
-        result.lastOrder = result.entries.back().order;
+    if (result.truncated && !lastMergedOrder.empty()) {
+        result.lastOrder.assign(lastMergedOrder);
     }
     co_return result;
 }

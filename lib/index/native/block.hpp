@@ -37,6 +37,13 @@ public:
     // After calling finish(), the builder is consumed — call reset() to reuse.
     std::string finish();
 
+    // Finalize the block in-place and return a view into internal storage,
+    // preserving buffer_ capacity across reset() calls (eliminates per-block
+    // heap reallocations during MemTable flushes and compactions).
+    std::string_view finishView();
+
+    std::string_view lastKey() const noexcept { return lastKey_; }
+
     // Approximate current size of the block (for flush threshold decisions).
     size_t currentSize() const;
 
@@ -88,18 +95,31 @@ public:
         bool valid() const { return valid_; }
         // Another entry follows the current one in this block.
         bool hasNext() const { return valid_ && offset_ < reader_->dataSize_; }
-        std::string_view key() const { return key_; }
+        std::string_view key() const {
+            return useOverflowKey_ ? std::string_view(overflowKey_) : std::string_view(inlineKey_, inlineKeyLen_);
+        }
         std::string_view value() const { return value_; }
 
     private:
         friend class BlockReader;
         explicit Iterator(const BlockReader* reader);
 
+        static constexpr size_t kInlineKeyCap = 128;
+
         const BlockReader* reader_ = nullptr;
         bool valid_ = false;
-        size_t offset_ = 0;  // Current position in block data
-        std::string key_;    // Fully reconstructed key
+        bool useOverflowKey_ = false;
+        size_t offset_ = 0;        // Current position in block data
+        size_t inlineKeyLen_ = 0;  // Length when stored inline
+        char inlineKey_[kInlineKeyCap];
+        std::string overflowKey_;  // Fallback for keys > 128 bytes
         std::string_view value_;
+
+        size_t currentKeyLen() const noexcept { return useOverflowKey_ ? overflowKey_.size() : inlineKeyLen_; }
+        void clearKey() noexcept {
+            inlineKeyLen_ = 0;
+            useOverflowKey_ = false;
+        }
 
         // Decode the entry at the current offset, updating key_ and value_.
         // Returns false if the offset is past the data region.

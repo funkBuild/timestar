@@ -1,5 +1,6 @@
 #include "table_value.hpp"
 
+#include "doc_scan_simd.hpp"
 #include "doc_short_simd.hpp"
 #include "text_out.hpp"
 
@@ -242,6 +243,68 @@ void appendDecimalPlain(std::string& out, const Decimal& d) {
 }  // namespace
 
 std::optional<std::string> parseWireNumber(std::string_view text, double& out) {
+    // Fast path for plain decimals of at most 15 significant digits (no
+    // exponent, no leading/trailing spaces): avoids 3 temporary std::strings,
+    // Decimal normalization, and std::from_chars. Every <=15-digit decimal
+    // round-trips through IEEE double with exact precision (DBL_DIG = 15), and
+    // mantissa / 10^frac is exact (10^k <= 10^15 < 2^53) for mantissa < 2^53.
+    if (!text.empty() && text.size() <= 17) {
+        const char* p = text.data();
+        const char* const end = p + text.size();
+        bool neg = false;
+        if (*p == '-') {
+            neg = true;
+            ++p;
+        }
+        if (p < end && *p >= '0' && *p <= '9') {
+            uint64_t mantissa = 0;
+            size_t totalDigits = 0;
+            size_t sigDigits = 0;
+            bool sawDot = false;
+            size_t fracDigits = 0;
+            bool fastOk = true;
+            while (p < end) {
+                const char c = *p++;
+                if (c >= '0' && c <= '9') {
+                    const uint64_t d = static_cast<uint64_t>(c - '0');
+                    ++totalDigits;
+                    if (sawDot) {
+                        ++fracDigits;
+                    }
+                    if (sigDigits > 0 || d != 0) {
+                        ++sigDigits;
+                        if (sigDigits > 15) {
+                            fastOk = false;
+                            break;
+                        }
+                        mantissa = mantissa * 10 + d;
+                    }
+                } else if (c == '.' && !sawDot) {
+                    sawDot = true;
+                } else {
+                    fastOk = false;
+                    break;
+                }
+            }
+            if (fastOk && totalDigits > 0 && fracDigits <= 15) {
+                if (mantissa == 0) {
+                    out = 0.0;
+                    return std::nullopt;
+                }
+                static constexpr double kPow10[16] = {
+                    1.0,    1e1,    1e2,    1e3,    1e4,    1e5,    1e6,    1e7,
+                    1e8,    1e9,    1e10,   1e11,   1e12,   1e13,   1e14,   1e15,
+                };
+                double v = static_cast<double>(mantissa);
+                if (fracDigits > 0) {
+                    v /= kPow10[fracDigits];
+                }
+                out = neg ? -v : v;
+                return std::nullopt;
+            }
+        }
+    }
+
     Decimal d;
     if (!textToDecimal(text, d)) {
         return "The parameter cannot be converted to a numeric value: " + std::string(text);
@@ -370,19 +433,25 @@ bool isCanonicalBase64(std::string_view text) {
     }
     body -= pad;
     const auto* p = reinterpret_cast<const unsigned char*>(text.data());
-    size_t i = 0;
-    for (; i + 8 <= body; i += 8) {
-        const int8_t acc = static_cast<int8_t>(kB64Decode.v[p[i]] | kB64Decode.v[p[i + 1]] | kB64Decode.v[p[i + 2]] |
-                                               kB64Decode.v[p[i + 3]] | kB64Decode.v[p[i + 4]] |
-                                               kB64Decode.v[p[i + 5]] | kB64Decode.v[p[i + 6]] |
-                                               kB64Decode.v[p[i + 7]]);
-        if (acc < 0) [[unlikely]] {
+    if (body >= 64) {
+        if (!simd::isBase64Body(text.data(), body)) {
             return false;
         }
-    }
-    for (; i < body; ++i) {
-        if (kB64Decode.v[p[i]] < 0) [[unlikely]] {
-            return false;
+    } else {
+        size_t i = 0;
+        for (; i + 8 <= body; i += 8) {
+            const int8_t acc = static_cast<int8_t>(kB64Decode.v[p[i]] | kB64Decode.v[p[i + 1]] |
+                                                   kB64Decode.v[p[i + 2]] | kB64Decode.v[p[i + 3]] |
+                                                   kB64Decode.v[p[i + 4]] | kB64Decode.v[p[i + 5]] |
+                                                   kB64Decode.v[p[i + 6]] | kB64Decode.v[p[i + 7]]);
+            if (acc < 0) [[unlikely]] {
+                return false;
+            }
+        }
+        for (; i < body; ++i) {
+            if (kB64Decode.v[p[i]] < 0) [[unlikely]] {
+                return false;
+            }
         }
     }
     // The bits that do not belong to a byte must be zero.
@@ -1345,28 +1414,30 @@ private:
 
     // A nested object: a binary, an escaped one-key map, or an ordinary map.
     bool object(int depth) {
-        // Binary: {"$b":"...."}
-        static constexpr std::string_view kBinaryOpen = "{\"$b\":\"";
-        if (static_cast<size_t>(end_ - p_) > kBinaryOpen.size() &&
-            std::memcmp(p_, kBinaryOpen.data(), kBinaryOpen.size()) == 0) {
-            const char* start = p_ + kBinaryOpen.size();
-            // base64 never needs an escape, so a backslash means this is an
-            // ordinary map whose first member happens to be named "$b".
-            const char* q = static_cast<const char*>(std::memchr(start, '"', static_cast<size_t>(end_ - start)));
-            if (q && end_ - q >= 2 && q[1] == '}' &&
-                std::memchr(start, '\\', static_cast<size_t>(q - start)) == nullptr) {
-                out_.lit("{\"B\":\"");
-                out_.write(start, static_cast<size_t>(q - start));
-                out_.lit("\"}");
-                p_ = q + 2;
+        // Fast check: binary ({"$b":"..."}) and sets ({"$ss":[...]}, ...) all
+        // start with "{\"$". Ordinary maps skip both checks with 1 branch.
+        if (end_ - p_ > 7 && p_[1] == '"' && p_[2] == '$') [[unlikely]] {
+            static constexpr std::string_view kBinaryOpen = "{\"$b\":\"";
+            if (std::memcmp(p_, kBinaryOpen.data(), kBinaryOpen.size()) == 0) {
+                const char* start = p_ + kBinaryOpen.size();
+                // base64 never needs an escape, so a backslash means this is an
+                // ordinary map whose first member happens to be named "$b".
+                const char* q = static_cast<const char*>(std::memchr(start, '"', static_cast<size_t>(end_ - start)));
+                if (q && end_ - q >= 2 && q[1] == '}' &&
+                    std::memchr(start, '\\', static_cast<size_t>(q - start)) == nullptr) {
+                    out_.lit("{\"B\":\"");
+                    out_.write(start, static_cast<size_t>(q - start));
+                    out_.lit("\"}");
+                    p_ = q + 2;
+                    return true;
+                }
+                // {"$b":"x",...} cannot be written by appendStored (a one-key "$b"
+                // map is escaped), but a map that merely STARTS with "$b" and has
+                // more members is an ordinary map: fall through.
+            }
+            if (end_ - p_ > 8 && set()) {
                 return true;
             }
-            // {"$b":"x",...} cannot be written by appendStored (a one-key "$b"
-            // map is escaped), but a map that merely STARTS with "$b" and has
-            // more members is an ordinary map: fall through.
-        }
-        if (end_ - p_ > 8 && p_[1] == '"' && p_[2] == '$' && set()) {
-            return true;
         }
         ++p_;
         out_.lit("{\"M\":{");

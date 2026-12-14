@@ -104,7 +104,6 @@ void SSTableWriter::add(std::string_view key, std::string_view value) {
         firstKey_.assign(key.data(), key.size());
         pendingData_.reserve(STREAM_FLUSH_THRESHOLD + STREAM_FLUSH_THRESHOLD / 4);
     }
-    lastKey_.assign(key.data(), key.size());
 
     if (currentBlock_.empty()) {
         currentBlockFirstKey_.assign(key.data(), key.size());
@@ -131,7 +130,9 @@ void SSTableWriter::flushBlock() {
     if (currentBlock_.empty())
         return;
 
-    auto rawBlock = currentBlock_.finish();
+    const auto blkLast = currentBlock_.lastKey();
+    lastKey_.assign(blkLast.data(), blkLast.size());
+    const std::string_view rawBlock = currentBlock_.finishView();
 
     // Compress with zstd (level configured at create time: 1=fast for L0, 3=better for L1+)
     static thread_local std::string tlSstCompBuf;
@@ -579,8 +580,12 @@ std::string SSTableReader::decompressRawBlock(const RawBlock& raw, std::string_v
         throw std::runtime_error("SSTable block uncompressed size too large: " + std::to_string(uncompressedSize) +
                                  " bytes (max " + std::to_string(MAX_BLOCK_SIZE) + ")");
     }
-    std::string result(uncompressedSize, '\0');
-    size_t decompSize = ZSTD_decompressDCtx(getSstDCtx(), result.data(), uncompressedSize, data + 4, raw.size - 4 - 4);
+    std::string result;
+    size_t decompSize = 0;
+    result.resize_and_overwrite(uncompressedSize, [&](char* dst, size_t n) noexcept {
+        decompSize = ZSTD_decompressDCtx(getSstDCtx(), dst, n, data + 4, raw.size - 4 - 4);
+        return ZSTD_isError(decompSize) ? 0 : decompSize;
+    });
     if (ZSTD_isError(decompSize)) {
         throw std::runtime_error(std::string("SSTable zstd decompression failed: ") + ZSTD_getErrorName(decompSize));
     }

@@ -706,6 +706,7 @@ seastar::future<> LsmStore::scanImpl(const std::string& start, const std::string
         auto& only = src[0];
         if (!only.sstIter) {
             only.memIter.seek(start);
+            size_t steps = 0;
             while (only.memIter.valid()) {
                 const auto key = only.memIter.key();
                 if (!inRange(key)) {
@@ -717,13 +718,14 @@ seastar::future<> LsmStore::scanImpl(const std::string& start, const std::string
                     }
                 }
                 only.memIter.next();
-                if (seastar::need_preempt()) {
+                if ((++steps & 31) == 0 && seastar::need_preempt()) {
                     co_await seastar::coroutine::maybe_yield();
                 }
             }
             co_return;
         }
         co_await only.seek(start);
+        size_t steps = 0;
         while (only.valid()) {
             const auto key = only.key();
             if (!inRange(key)) {
@@ -735,7 +737,7 @@ seastar::future<> LsmStore::scanImpl(const std::string& start, const std::string
                     break;
                 }
             }
-            if (seastar::need_preempt() || !only.tryNext()) {
+            if (((++steps & 31) == 0 && seastar::need_preempt()) || !only.tryNext()) {
                 co_await only.next();
             }
         }

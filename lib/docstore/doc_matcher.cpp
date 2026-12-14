@@ -273,6 +273,29 @@ std::expected<Matcher, std::string> Matcher::compile(const Json& query) {
                 needle.push_back(':');
                 appendJson(needle, *eqValue);
                 m.needles_.push_back(std::move(needle));
+            } else if (c.isOps && !notAProperty) {
+                // Build SIMD key-prefix numeric prefilter when all ops require
+                // a matching property (no $ne/$all) and at least one compares a
+                // number. Sound because canonical JSON writes `"<last>":<num>`
+                // with no whitespace around ':'.
+                bool allPositive = !c.ops.empty();
+                std::vector<std::pair<MatchOp, double>> numOps;
+                for (const auto& [op, operand] : c.ops) {
+                    if (op == MatchOp::Ne || op == MatchOp::All) {
+                        allPositive = false;
+                        break;
+                    }
+                    if (const auto* n = operand.get_if<double>()) {
+                        numOps.emplace_back(op, *n);
+                    }
+                }
+                if (allPositive && !numOps.empty()) {
+                    c.keyColonNeedle.reserve(last.size() + 3);
+                    appendJsonString(c.keyColonNeedle, last);
+                    c.keyColonNeedle.push_back(':');
+                    c.numericOps = std::move(numOps);
+                    m.hasNumericPrefilter_ = true;
+                }
             }
         }
 
@@ -373,6 +396,83 @@ bool Matcher::mayMatchRaw(std::string_view json) const {
             return false;
         }
     }
+    if (!hasNumericPrefilter_) {
+        return true;
+    }
+    for (const auto& c : conditions_) {
+        if (!c.keyColonNeedle.empty()) {
+            const char* const data = json.data();
+            const size_t len = json.size();
+            const char* const needle = c.keyColonNeedle.data();
+            const size_t nlen = c.keyColonNeedle.size();
+            bool anyOk = false;
+            size_t pos = 0;
+            while (pos + nlen < len) {
+                const size_t rel = simd::findSubstringPos(data + pos, len - pos, needle, nlen);
+                if (rel == std::string_view::npos) {
+                    break;
+                }
+                const size_t valStart = pos + rel + nlen;
+                pos = pos + rel + 1;
+                if (valStart >= len) {
+                    break;
+                }
+                const unsigned char first = static_cast<unsigned char>(data[valStart]);
+                if (first != '-' && (first < '0' || first > '9')) {
+                    continue;
+                }
+                size_t valEnd = valStart + 1;
+                while (valEnd < len) {
+                    const char ch = data[valEnd];
+                    if ((ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') {
+                        ++valEnd;
+                    } else {
+                        break;
+                    }
+                }
+                const auto parsed = raw::numberValue(
+                    raw::Value{raw::Kind::Number, std::string_view(data + valStart, valEnd - valStart)});
+                if (!parsed) {
+                    anyOk = true;
+                    break;
+                }
+                const double v = *parsed;
+                bool allOk = true;
+                for (const auto& [op, bound] : c.numericOps) {
+                    switch (op) {
+                        case MatchOp::Eq:
+                            allOk = (v == bound);
+                            break;
+                        case MatchOp::Gt:
+                            allOk = (v > bound);
+                            break;
+                        case MatchOp::Gte:
+                            allOk = (v >= bound);
+                            break;
+                        case MatchOp::Lt:
+                            allOk = (v < bound);
+                            break;
+                        case MatchOp::Lte:
+                            allOk = (v <= bound);
+                            break;
+                        default:
+                            allOk = true;
+                            break;
+                    }
+                    if (!allOk) {
+                        break;
+                    }
+                }
+                if (allOk) {
+                    anyOk = true;
+                    break;
+                }
+            }
+            if (!anyOk) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -432,9 +532,83 @@ std::optional<int> rawCompare(const RawScalar& v, const Json& operand) {
 
 }  // namespace
 
+static bool numericKeyPrefilterPasses(const Matcher::Condition& c, std::string_view json) {
+    if (c.keyColonNeedle.empty()) {
+        return true;
+    }
+    const char* const data = json.data();
+    const size_t len = json.size();
+    const char* const needle = c.keyColonNeedle.data();
+    const size_t nlen = c.keyColonNeedle.size();
+
+    size_t pos = 0;
+    while (pos + nlen < len) {
+        const size_t rel = simd::findSubstringPos(data + pos, len - pos, needle, nlen);
+        if (rel == std::string_view::npos) {
+            return false;
+        }
+        const size_t valStart = pos + rel + nlen;
+        pos = pos + rel + 1;
+        if (valStart >= len) {
+            return false;
+        }
+        const unsigned char first = static_cast<unsigned char>(data[valStart]);
+        if (first != '-' && (first < '0' || first > '9')) {
+            continue;
+        }
+        size_t valEnd = valStart + 1;
+        while (valEnd < len) {
+            const char ch = data[valEnd];
+            if ((ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') {
+                ++valEnd;
+            } else {
+                break;
+            }
+        }
+        const auto parsed = raw::numberValue(raw::Value{RawKind::Number, std::string_view(data + valStart, valEnd - valStart)});
+        if (!parsed) {
+            return true;  // Conservative: fall through to exact lookup/DOM.
+        }
+        const double v = *parsed;
+        bool allOk = true;
+        for (const auto& [op, bound] : c.numericOps) {
+            switch (op) {
+                case MatchOp::Eq:
+                    allOk = (v == bound);
+                    break;
+                case MatchOp::Gt:
+                    allOk = (v > bound);
+                    break;
+                case MatchOp::Gte:
+                    allOk = (v >= bound);
+                    break;
+                case MatchOp::Lt:
+                    allOk = (v < bound);
+                    break;
+                case MatchOp::Lte:
+                    allOk = (v <= bound);
+                    break;
+                default:
+                    allOk = true;
+                    break;
+            }
+            if (!allOk) {
+                break;
+            }
+        }
+        if (allOk) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<bool> Matcher::evalConditionRaw(const Condition& c, std::string_view json) {
     if (!c.rawSimple) {
         return std::nullopt;
+    }
+    if (!numericKeyPrefilterPasses(c, json)) {
+        return false;
     }
     const raw::Value found = raw::lookup(json, c.quotedSegments);
     if (found.kind == RawKind::Unsupported) {

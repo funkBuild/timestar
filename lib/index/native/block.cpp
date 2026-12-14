@@ -76,31 +76,31 @@ void BlockBuilder::add(std::string_view key, std::string_view value) {
     ++entryCount_;
 }
 
-std::string BlockBuilder::finish() {
+std::string_view BlockBuilder::finishView() {
     // Remove duplicate first restart if present (constructor + first add both push 0)
     if (restartOffsets_.size() >= 2 && restartOffsets_[0] == 0 && restartOffsets_[1] == 0) {
         restartOffsets_.erase(restartOffsets_.begin());
     }
 
-    // Append restart offsets as fixed32 little-endian
-    for (uint32_t offset : restartOffsets_) {
-        char buf[4];
-        buf[0] = static_cast<char>(offset & 0xff);
-        buf[1] = static_cast<char>((offset >> 8) & 0xff);
-        buf[2] = static_cast<char>((offset >> 16) & 0xff);
-        buf[3] = static_cast<char>((offset >> 24) & 0xff);
-        buffer_.append(buf, 4);
-    }
+    // Append restart offsets + count in a single resize_and_overwrite pass.
+    const size_t nRestarts = restartOffsets_.size();
+    const size_t footerBytes = (nRestarts + 1) * sizeof(uint32_t);
+    const size_t base = buffer_.size();
+    buffer_.resize_and_overwrite(base + footerBytes, [&](char* out, size_t) noexcept {
+        char* p = out + base;
+        for (uint32_t offset : restartOffsets_) {
+            std::memcpy(p, &offset, sizeof(uint32_t));
+            p += sizeof(uint32_t);
+        }
+        const uint32_t count = static_cast<uint32_t>(nRestarts);
+        std::memcpy(p, &count, sizeof(uint32_t));
+        return base + footerBytes;
+    });
+    return buffer_;
+}
 
-    // Append restart count as fixed32
-    uint32_t count = static_cast<uint32_t>(restartOffsets_.size());
-    char buf[4];
-    buf[0] = static_cast<char>(count & 0xff);
-    buf[1] = static_cast<char>((count >> 8) & 0xff);
-    buf[2] = static_cast<char>((count >> 16) & 0xff);
-    buf[3] = static_cast<char>((count >> 24) & 0xff);
-    buffer_.append(buf, 4);
-
+std::string BlockBuilder::finish() {
+    (void)finishView();
     return std::move(buffer_);
 }
 
@@ -183,12 +183,25 @@ bool BlockReader::Iterator::decodeEntry() {
     }
 
     // Reconstruct key: keep shared prefix from previous key, append suffix
-    if (shared > key_.size()) {
+    if (shared > currentKeyLen()) {
         valid_ = false;
         return false;
     }
-    key_.resize(shared);
-    key_.append(p, unshared);
+    const size_t newLen = static_cast<size_t>(shared) + unshared;
+    if (!useOverflowKey_ && newLen <= kInlineKeyCap) [[likely]] {
+        if (unshared > 0) {
+            std::memcpy(inlineKey_ + shared, p, unshared);
+        }
+        inlineKeyLen_ = newLen;
+    } else {
+        if (!useOverflowKey_) {
+            overflowKey_.assign(inlineKey_, shared);
+            useOverflowKey_ = true;
+        } else {
+            overflowKey_.resize(shared);
+        }
+        overflowKey_.append(p, unshared);
+    }
     p += unshared;
 
     value_ = std::string_view(p, valLen);
@@ -205,7 +218,7 @@ void BlockReader::Iterator::seekToRestartPoint(size_t restartIndex) {
         return;
     }
     offset_ = BlockReader::decodeFixed32(reader_->restartsBase_ + restartIndex * 4);
-    key_.clear();  // Restart points always store the full key (shared=0)
+    clearKey();  // Restart points always store the full key (shared=0)
     decodeEntry();
 }
 
@@ -215,7 +228,7 @@ void BlockReader::Iterator::seekToFirst() {
         return;
     }
     offset_ = 0;
-    key_.clear();
+    clearKey();
     decodeEntry();
 }
 
@@ -260,7 +273,7 @@ void BlockReader::Iterator::seek(std::string_view target) {
 
     // Position at the restart point and linear scan to find target
     seekToRestartPoint(lo);
-    while (valid_ && key_ < target) {
+    while (valid_ && key() < target) {
         next();
     }
 }

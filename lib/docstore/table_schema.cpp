@@ -124,6 +124,38 @@ std::string routingText(const AttrValue& value) {
     return out;
 }
 
+// Skips one encoded key attribute at the front of `key` without allocating.
+bool skipKeyAttr(const KeyAttr& attr, std::string_view& key) noexcept {
+    if (attr.type == KeyType::Number) {
+        if (key.size() < 8) {
+            return false;
+        }
+        key.remove_prefix(8);
+        return true;
+    }
+    const char* p = key.data();
+    const char* const end = p + key.size();
+    while (p < end) {
+        const void* z = std::memchr(p, '\0', static_cast<size_t>(end - p));
+        if (!z) {
+            return false;
+        }
+        p = static_cast<const char*>(z);
+        if (p + 1 >= end) {
+            return false;
+        }
+        if (p[1] == '\0') {
+            key.remove_prefix(static_cast<size_t>((p + 2) - key.data()));
+            return true;
+        }
+        if (p[1] != '\xFF') {
+            return false;
+        }
+        p += 2;
+    }
+    return false;
+}
+
 // Removes one encoded key attribute from the front of `key`.
 bool takeKeyAttr(const KeyAttr& attr, std::string_view& key, bool last, AttrValue& out) {
     if (attr.type == KeyType::Number) {
@@ -721,17 +753,21 @@ bool itemKeyOfIndexEntry(const TableSchema& schema, const IndexDef& index, std::
         return false;
     }
     std::string_view rest = entryKey.substr(kIndexOrderOffset);
-    AttrValue ignored;
-    if (!takeKeyAttr(index.hash, rest, false, ignored)) {
+    if (!skipKeyAttr(index.hash, rest)) {
         return false;
     }
-    if (index.hasRange && !takeKeyAttr(index.range, rest, false, ignored)) {
+    if (index.hasRange && !skipKeyAttr(index.range, rest)) {
         return false;
     }
     if (rest.size() < 2) {
         return false;
     }
-    itemKey = tableItemPrefix(schema.id);
+    // Preserve itemKey's existing heap capacity instead of move-assigning a
+    // 5-byte SSO temporary (which freed the buffer and forced a malloc per row).
+    itemKey.clear();
+    itemKey.reserve(5 + rest.size());
+    itemKey.push_back(kTagItem);
+    putU32(itemKey, schema.id);
     itemKey.append(rest);
     return true;
 }

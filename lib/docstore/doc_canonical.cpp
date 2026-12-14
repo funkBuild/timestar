@@ -7,6 +7,7 @@
 
 #include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -90,9 +91,63 @@ constexpr size_t kInlineBitmapWords = 128;  // 8 KB of text
 constexpr size_t kInlineKeys = 64;
 constexpr size_t kInlineTableSlots = 128;
 
+inline bool isJsonWs(char c) noexcept {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+// Strict RFC 8259 JSON number grammar check for tokens forwarded to from_chars.
+inline bool isValidJsonNumberToken(const char* p, const char* end) noexcept {
+    if (p >= end) {
+        return false;
+    }
+    if (*p == '-') {
+        ++p;
+        if (p >= end) {
+            return false;
+        }
+    }
+    if (*p == '0') {
+        ++p;
+        if (p < end && *p >= '0' && *p <= '9') {
+            return false;  // leading zero
+        }
+    } else if (*p >= '1' && *p <= '9') {
+        ++p;
+        while (p < end && *p >= '0' && *p <= '9') {
+            ++p;
+        }
+    } else {
+        return false;
+    }
+    if (p < end && *p == '.') {
+        ++p;
+        if (p >= end || *p < '0' || *p > '9') {
+            return false;
+        }
+        while (p < end && *p >= '0' && *p <= '9') {
+            ++p;
+        }
+    }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        ++p;
+        if (p < end && (*p == '+' || *p == '-')) {
+            ++p;
+        }
+        if (p >= end || *p < '0' || *p > '9') {
+            return false;
+        }
+        while (p < end && *p >= '0' && *p <= '9') {
+            ++p;
+        }
+    }
+    return p == end;
+}
+
+template <bool Emit = false>
 class Verifier {
 public:
-    Verifier(const char* begin, const char* end) : begin_(begin), p_(begin), end_(end) {
+    Verifier(const char* begin, const char* end, std::string* out = nullptr)
+        : begin_(begin), p_(begin), end_(end), out_(out) {
         // One vectorised pass marks every byte a string scanner has to look
         // at (quotes, backslashes, control characters, non-ASCII). Scanning a
         // string is then a bit search, however short the string is.
@@ -108,7 +163,19 @@ public:
         words_ = words;
     }
 
-    bool run() { return value() && p_ == end_; }
+    bool run() {
+        if constexpr (Emit) {
+            emitting_ = true;
+            skipWs();
+            if (!value()) {
+                return false;
+            }
+            skipWs();
+            return p_ == end_;
+        } else {
+            return value() && p_ == end_;
+        }
+    }
 
     // Like run(), for an insert request body: also collects the text of each
     // document it carries (see splitCanonicalInsertBody).
@@ -134,8 +201,62 @@ public:
         return true;
     }
 
+    bool runCanonicalizeInsertBody(std::vector<std::pair<uint32_t, uint32_t>>& outSpans) {
+        static_assert(Emit);
+        emitting_ = false;
+        skipWs();
+        if (p_ >= end_ || *p_ != '{') {
+            return false;
+        }
+        capture_ = true;
+        if (!value()) {
+            return false;
+        }
+        skipWs();
+        if (p_ != end_) {
+            return false;
+        }
+        if (sawDocuments_) {
+            if (!documentsUsable_) {
+                return false;
+            }
+            outSpans = std::move(manyEmitSpans_);
+            return true;
+        }
+        if (!sawDocument_ || !documentUsable_) {
+            return false;
+        }
+        outSpans.assign(1, oneEmitSpan_);
+        return true;
+    }
+
 private:
+    void skipWs() noexcept {
+        if constexpr (Emit) {
+            while (p_ < end_ && isJsonWs(*p_)) {
+                ++p_;
+            }
+        }
+    }
+
+    void emitChar(char c) {
+        if constexpr (Emit) {
+            if (emitting_) {
+                out_->push_back(c);
+            }
+        }
+    }
+
+    void emitSpan(const char* data, size_t len) {
+        if constexpr (Emit) {
+            if (emitting_) {
+                out_->append(data, len);
+            }
+        }
+    }
+
     bool value() {
+        skipWs();
         if (p_ >= end_) {
             return false;
         }
@@ -161,6 +282,7 @@ private:
         if (static_cast<size_t>(end_ - p_) < word.size() || std::memcmp(p_, word.data(), word.size()) != 0) {
             return false;
         }
+        emitSpan(word.data(), word.size());
         p_ += word.size();
         return true;
     }
@@ -198,6 +320,7 @@ private:
                     *contents = std::string_view(start, static_cast<size_t>(p_ - start));
                 }
                 ++p_;
+                emitSpan(start - 1, static_cast<size_t>(p_ - (start - 1)));
                 return true;
             }
             if (c >= 0x80) {
@@ -289,9 +412,13 @@ private:
                 return viaConversion(start, q);
             }
             if (leadingZero && (digitCount > 1 || start != digits)) {
+                if constexpr (Emit) {
+                    return viaConversion(start, q);
+                }
                 return false;
             }
             p_ = q;
+            emitSpan(start, static_cast<size_t>(q - start));
             return true;
         }
         if (next == '.') {
@@ -307,6 +434,7 @@ private:
                 if (!leadingZero) {
                     if (digitCount + fractionCount <= 15) {
                         p_ = r;
+                        emitSpan(start, static_cast<size_t>(r - start));
                         return true;
                     }
                 } else if (digitCount == 1) {
@@ -318,6 +446,7 @@ private:
                     }
                     if (zeros <= 5 && fractionCount - zeros <= 15) {
                         p_ = r;
+                        emitSpan(start, static_cast<size_t>(r - start));
                         return true;
                     }
                 }
@@ -330,10 +459,22 @@ private:
     }
 
     bool viaConversion(const char* start, const char* tokenEnd) {
+        if constexpr (Emit) {
+            if (!isValidJsonNumberToken(start, tokenEnd)) {
+                return false;
+            }
+        }
         double parsed = 0;
         const auto res = std::from_chars(start, tokenEnd, parsed);
-        if (res.ec != std::errc{} || res.ptr != tokenEnd) {
+        if (res.ec != std::errc{} || res.ptr != tokenEnd || !std::isfinite(parsed)) {
             return false;
+        }
+        if constexpr (Emit) {
+            if (emitting_) {
+                appendJsNumber(*out_, parsed);
+            }
+            p_ = tokenEnd;
+            return true;
         }
         scratch_.clear();
         appendJsNumber(scratch_, parsed);
@@ -398,13 +539,17 @@ private:
             return false;
         }
         ++p_;
+        emitChar('{');
         const size_t firstKey = keyCount_;
+        skipWs();
         if (p_ < end_ && *p_ == '}') {
             ++p_;
+            emitChar('}');
             --depth_;
             return true;
         }
         for (;;) {
+            skipWs();
             if (p_ >= end_ || *p_ != '"') {
                 return false;
             }
@@ -421,10 +566,13 @@ private:
                 }
             }
             pushKey(key);
+            skipWs();
             if (p_ >= end_ || *p_ != ':') {
                 return false;
             }
             ++p_;
+            emitChar(':');
+            skipWs();
             if (capture_ && depth_ == 1 && (key == "documents" || key == "document")) {
                 if (!captureMember(key.size() == 9)) {
                     return false;
@@ -432,15 +580,18 @@ private:
             } else if (!value()) {
                 return false;
             }
+            skipWs();
             if (p_ >= end_) {
                 return false;
             }
             if (*p_ == ',') {
                 ++p_;
+                emitChar(',');
                 continue;
             }
             if (*p_ == '}') {
                 ++p_;
+                emitChar('}');
                 break;
             }
             return false;
@@ -456,6 +607,7 @@ private:
     // The value of a top-level "documents" / "document" member of an insert
     // body: verified like any other value, and remembered.
     bool captureMember(bool many) {
+        skipWs();
         const char* const start = p_;
         if (many) {
             sawDocuments_ = true;
@@ -466,14 +618,31 @@ private:
             return value();
         }
         sawDocument_ = true;
-        if (!value()) {
-            return false;
+        if constexpr (Emit) {
+            const bool isObj = (p_ < end_ && *p_ == '{');
+            const uint32_t off = static_cast<uint32_t>(out_->size());
+            const bool prevEmit = emitting_;
+            emitting_ = isObj;
+            const bool ok = value();
+            emitting_ = prevEmit;
+            if (!ok) {
+                return false;
+            }
+            if (isObj) {
+                documentUsable_ = true;
+                oneEmitSpan_ = {off, static_cast<uint32_t>(out_->size() - off)};
+            }
+            return true;
+        } else {
+            if (!value()) {
+                return false;
+            }
+            if (*start == '{') {
+                documentUsable_ = true;
+                one_ = std::string_view(start, static_cast<size_t>(p_ - start));
+            }
+            return true;
         }
-        if (*start == '{') {
-            documentUsable_ = true;
-            one_ = std::string_view(start, static_cast<size_t>(p_ - start));
-        }
-        return true;
     }
 
     bool array(bool captureElements) {
@@ -481,32 +650,68 @@ private:
             return false;
         }
         ++p_;
+        if (!captureElements) {
+            emitChar('[');
+        }
+        skipWs();
         if (p_ < end_ && *p_ == ']') {
             ++p_;
+            if (!captureElements) {
+                emitChar(']');
+            }
             --depth_;
             return true;
         }
         for (;;) {
+            skipWs();
             const char* const start = p_;
-            if (!value()) {
-                return false;
-            }
-            if (captureElements) {
-                if (*start == '{') {
-                    many_.emplace_back(start, static_cast<size_t>(p_ - start));
-                } else {
-                    documentsUsable_ = false;
+            if constexpr (Emit) {
+                if (captureElements) {
+                    const bool isObj = (p_ < end_ && *p_ == '{');
+                    const uint32_t off = static_cast<uint32_t>(out_->size());
+                    const bool prevEmit = emitting_;
+                    emitting_ = isObj;
+                    const bool ok = value();
+                    emitting_ = prevEmit;
+                    if (!ok) {
+                        return false;
+                    }
+                    if (isObj) {
+                        manyEmitSpans_.emplace_back(off, static_cast<uint32_t>(out_->size() - off));
+                    } else {
+                        documentsUsable_ = false;
+                    }
+                } else if (!value()) {
+                    return false;
+                }
+            } else {
+                if (!value()) {
+                    return false;
+                }
+                if (captureElements) {
+                    if (*start == '{') {
+                        many_.emplace_back(start, static_cast<size_t>(p_ - start));
+                    } else {
+                        documentsUsable_ = false;
+                    }
                 }
             }
+            skipWs();
             if (p_ >= end_) {
                 return false;
             }
             if (*p_ == ',') {
                 ++p_;
+                if (!captureElements) {
+                    emitChar(',');
+                }
                 continue;
             }
             if (*p_ == ']') {
                 ++p_;
+                if (!captureElements) {
+                    emitChar(']');
+                }
                 break;
             }
             return false;
@@ -520,6 +725,8 @@ private:
     const char* begin_;
     const char* p_;
     const char* end_;
+    std::string* out_ = nullptr;
+    bool emitting_ = false;
     int depth_ = 0;
     size_t keyCount_ = 0;
     std::vector<std::string_view> heapKeys_;  // overflow when active keys > kInlineKeys
@@ -535,6 +742,8 @@ private:
     bool sawDocument_ = false, documentUsable_ = false;
     std::vector<std::string_view> many_;
     std::string_view one_;
+    std::vector<std::pair<uint32_t, uint32_t>> manyEmitSpans_;
+    std::pair<uint32_t, uint32_t> oneEmitSpan_{0, 0};
 
     std::string_view inlineKeys_[kInlineKeys];
     uint32_t inlineTable_[kInlineTableSlots];
@@ -544,19 +753,54 @@ private:
 }  // namespace
 
 bool isCanonicalJson(std::string_view text) {
-    if (text.size() > UINT32_MAX) {
+    if (text.empty() || text.size() > UINT32_MAX) {
         return false;
     }
-    return Verifier(text.data(), text.data() + text.size()).run();
+    if (isJsonWs(text[0]) || ((text[0] == '{' || text[0] == '[') && text.size() >= 2 && isJsonWs(text[1]))) {
+        return false;
+    }
+    return Verifier<false>(text.data(), text.data() + text.size()).run();
+}
+
+bool canonicalizeJson(std::string_view text, std::string& out) {
+    out.clear();
+    if (text.empty() || text.size() > UINT32_MAX) {
+        return false;
+    }
+    out.reserve(text.size());
+    if (!Verifier<true>(text.data(), text.data() + text.size(), &out).run()) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 bool splitCanonicalInsertBody(std::string_view body, std::vector<std::string_view>& documents) {
     documents.clear();
-    if (body.size() > UINT32_MAX) {
+    if (body.empty() || body.size() > UINT32_MAX) {
+        return false;
+    }
+    if (body[0] != '{' || (body.size() >= 2 && isJsonWs(body[1]))) {
         return false;
     }
     // One pass both verifies the body and finds its documents.
-    return Verifier(body.data(), body.data() + body.size()).runInsertBody(documents);
+    return Verifier<false>(body.data(), body.data() + body.size()).runInsertBody(documents);
+}
+
+bool splitAndCanonicalizeInsertBody(std::string_view body, std::string& outArena,
+                                    std::vector<std::pair<uint32_t, uint32_t>>& outSpans) {
+    outArena.clear();
+    outSpans.clear();
+    if (body.empty() || body.size() > UINT32_MAX) {
+        return false;
+    }
+    outArena.reserve(body.size());
+    if (!Verifier<true>(body.data(), body.data() + body.size(), &outArena).runCanonicalizeInsertBody(outSpans)) {
+        outArena.clear();
+        outSpans.clear();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace timestar::docstore

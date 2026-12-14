@@ -100,19 +100,29 @@ struct ReadRequest {
     uint64_t maxBytes = 1024 * 1024;
     const Condition* filter = nullptr;
     bool wantItems = true;  // false: only count
+    // Optional shard-side wire encoding / top-level projection pushdown.
+    // When set, each owning shard encodes matched items directly into wire JSON
+    // (setting ReadEntry::alreadyWire = true), parallelising wire transcoding
+    // across shards and avoiding full-item copies on projected Scans/Queries.
+    const std::string_view* projectTopLevel = nullptr;
+    size_t projectTopLevelCount = 0;
+    bool encodeToWire = false;
 };
 
 struct ReadEntry {
-    std::string order;        // the physical key from kItemOrderOffset / kIndexOrderOffset: sorts as the read does
-    uint32_t itemOffset = 0;  // byte offset into owning ReadPage / ReadResult itemArena
-    uint32_t itemLen = 0;     // byte length in itemArena; 0 unless matched and wanted
+    uint32_t orderOffset = 0;  // byte offset into owning ReadPage / ReadResult orderArena
+    uint32_t orderLen = 0;     // byte length in orderArena (0 when compactUnmatched)
+    uint32_t itemOffset = 0;   // byte offset into owning ReadPage / ReadResult itemArena
+    uint32_t itemLen = 0;      // byte length in itemArena; 0 unless matched and wanted
+    uint32_t bytes = 0;        // unprojected stored payload bytes (for DynamoDB 1 MB budget)
     bool matched = false;
-    uint32_t bytes = 0;
+    bool alreadyWire = false;  // true when itemOf(entry) is already DynamoDB wire JSON
 };
 
 struct ReadPage {
     std::vector<ReadEntry> entries;  // evaluated items (or matched-only when compactUnmatched), in read order
     std::string itemArena;           // contiguous backing store for entry payloads (avoids 1 heap string per row)
+    std::string orderArena;          // contiguous backing store for entry order keys (avoids 1 heap string per row)
     uint64_t scannedCount = 0;       // total non-expired items evaluated (equals entries.size() when !compactUnmatched)
     std::string lastOrder;           // set when more == true: order key of the last evaluated item
     bool more = false;               // stopped at the limit or the byte budget, not at the end of the range
@@ -122,10 +132,20 @@ struct ReadPage {
         return std::string_view(itemArena).substr(e.itemOffset, e.itemLen);
     }
 
+    std::string_view orderOf(const ReadEntry& e) const noexcept {
+        return std::string_view(orderArena).substr(e.orderOffset, e.orderLen);
+    }
+
     void appendItem(ReadEntry& e, std::string_view payload) {
         e.itemOffset = static_cast<uint32_t>(itemArena.size());
         e.itemLen = static_cast<uint32_t>(payload.size());
         itemArena.append(payload);
+    }
+
+    void appendOrder(ReadEntry& e, std::string_view order) {
+        e.orderOffset = static_cast<uint32_t>(orderArena.size());
+        e.orderLen = static_cast<uint32_t>(order.size());
+        orderArena.append(order);
     }
 };
 

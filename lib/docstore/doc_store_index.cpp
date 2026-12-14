@@ -729,6 +729,7 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
     uint64_t returnedBytes = 0;
     std::string keyBuf = tablePrefix(prefix, {});
     const size_t keyBaseLen = keyBuf.size();
+    bool concatReserved = false;
     for (size_t idx = 0; idx < idSpans.size(); ++idx) {
         const std::string_view id = spanView(idSpans[idx]);
         keyBuf.resize(keyBaseLen);
@@ -770,6 +771,13 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
                 parsed = matched;
             }
             if (matched) {
+                if (sink.concat && !concatReserved && idSpans.size() > 1) {
+                    const size_t est = std::min<size_t>(
+                        idSpans.size() * (view->payload.size() + 2),
+                        static_cast<size_t>(std::min<uint64_t>(budget.returnBytes + 64, 16 * 1024 * 1024)));
+                    sink.concat->reserve(sink.concat->size() + est);
+                    concatReserved = true;
+                }
                 returnedBytes += view->payload.size();
                 emitFound(out, sink, id, view->rev, view->payload, doc, parsed);
             }

@@ -166,13 +166,18 @@ public:
     void reserve(size_t) noexcept {}
 
     [[gnu::always_inline]] V& operator[](uint64_t key) {
-        if (size_ > 0 && key > maxKey_ && tailCur_ < tailEnd_) [[likely]] {
-            value_type* slot = tailCur_++;
-            ::new (static_cast<void*>(slot))
-                value_type(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple());
-            maxKey_ = key;
-            hint_ = size_++;
-            return slot->second;
+        if (size_ > 0) [[likely]] {
+            if (sorted_ && key == maxKey_) [[likely]] {
+                return (tailCur_ - 1)->second;
+            }
+            if (key > maxKey_ && tailCur_ < tailEnd_) [[likely]] {
+                value_type* slot = tailCur_++;
+                ::new (static_cast<void*>(slot))
+                    value_type(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple());
+                maxKey_ = key;
+                hint_ = size_++;
+                return slot->second;
+            }
         }
         const size_t found = findIndex(key);
         if (found != kNone) {

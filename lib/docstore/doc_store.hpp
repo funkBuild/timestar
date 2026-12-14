@@ -303,7 +303,10 @@ private:
     seastar::future<DocWriteResult> finishDocWriteSlow(PartitionLocks::Holder lock, DocWriteResult result,
                                                        seastar::future<> wbFut);
     seastar::future<DocWriteResult> insertDocumentsSlow(std::string_view ns, std::string_view collection,
-                                                        std::string_view body);
+                                                        std::string_view body, bool preSplit = false,
+                                                        std::vector<std::string_view> preSpans = {},
+                                                        std::string preArena = {},
+                                                        std::vector<std::pair<uint32_t, uint32_t>> preArenaSpans = {});
     seastar::future<DocWriteResult> updateDocumentsSlow(std::string_view ns, std::string_view collection,
                                                         const Matcher& matcher, const Updater& updater);
     QueryPage finishPinnedQuery(const Matcher& matcher, std::optional<std::string> stored);

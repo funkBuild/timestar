@@ -2,6 +2,7 @@
 
 #include "group_key.hpp"
 #include "http_query_handler.hpp"  // For SeriesResult
+#include "simd_aggregator.hpp"
 #include "yield_policy.hpp"
 
 #include <algorithm>
@@ -67,69 +68,233 @@ static seastar::future<bool> anyRawNaN(const std::vector<PartialAggregationResul
     co_return false;
 }
 
-// SIMD element-wise fold for aligned-timestamp raw-value partials.
-// Callers must have excluded NaN inputs (see anyRawNaN) — the folds here are
-// deliberately branch-free and would poison sums / lose min-max on NaN.
-// Combines K value arrays into one using the aggregation method.
-// Outputs merged (timestamps, values, counts). O(KN) time, zero merge overhead.
+// L1d-tiled element-wise fold for aligned-timestamp raw-value partials.
+// Processes 2048-point tiles across all K series so the accumulator buffer
+// stays in L1d instead of streaming through L3/DRAM K times, and finalizes
+// AVG/COUNT directly into `out` without allocating an N-element counts vector.
+[[gnu::noinline]] static void foldAlignedRawTile(const double* const* srcs, size_t K, AggregationMethod method,
+                                                 const uint64_t* ts, size_t seg, size_t end, double* compactDst,
+                                                 AggregatedPoint* pointsDst) {
+    constexpr size_t kTile = 2048;
+    alignas(64) double acc[kTile];
+    const double dK = static_cast<double>(K);
+
+    for (size_t base = seg; base < end; base += kTile) {
+        const size_t len = std::min(kTile, end - base);
+        if (method == AggregationMethod::COUNT) {
+            if (compactDst) {
+                for (size_t i = 0; i < len; ++i)
+                    compactDst[base + i] = dK;
+            } else {
+                for (size_t i = 0; i < len; ++i)
+                    pointsDst[base + i] = {ts[base + i], dK, K};
+            }
+            continue;
+        }
+
+        if (method == AggregationMethod::FIRST || method == AggregationMethod::LATEST) {
+            const double* s0 = srcs[0] + base;
+            if (compactDst) {
+                if (compactDst + base != s0)
+                    std::memcpy(compactDst + base, s0, len * sizeof(double));
+            } else {
+                for (size_t i = 0; i < len; ++i)
+                    pointsDst[base + i] = {ts[base + i], s0[i], K};
+            }
+            continue;
+        }
+
+        std::memcpy(acc, srcs[0] + base, len * sizeof(double));
+        switch (method) {
+            case AggregationMethod::AVG:
+            case AggregationMethod::SUM:
+                for (size_t s = 1; s < K; ++s) {
+                    const double* src = srcs[s] + base;
+                    for (size_t i = 0; i < len; ++i)
+                        acc[i] += src[i];
+                }
+                if (method == AggregationMethod::AVG && K > 1) {
+                    for (size_t i = 0; i < len; ++i)
+                        acc[i] /= dK;
+                }
+                break;
+            case AggregationMethod::MIN:
+                for (size_t s = 1; s < K; ++s) {
+                    const double* src = srcs[s] + base;
+                    for (size_t i = 0; i < len; ++i)
+                        acc[i] = std::min(acc[i], src[i]);
+                }
+                break;
+            case AggregationMethod::MAX:
+                for (size_t s = 1; s < K; ++s) {
+                    const double* src = srcs[s] + base;
+                    for (size_t i = 0; i < len; ++i)
+                        acc[i] = std::max(acc[i], src[i]);
+                }
+                break;
+            default:
+                throw std::logic_error("foldAlignedRawTile called for unsupported method");
+        }
+
+        if (compactDst) {
+            std::memcpy(compactDst + base, acc, len * sizeof(double));
+        } else {
+            for (size_t i = 0; i < len; ++i)
+                pointsDst[base + i] = {ts[base + i], acc[i], K};
+        }
+    }
+}
+
 static seastar::future<> foldAlignedRawValues(const std::vector<PartialAggregationResult*>& partials,
-                                              AggregationMethod method, std::vector<uint64_t>& outTs,
-                                              std::vector<double>& outVals, std::vector<size_t>& outCounts,
-                                              bool compactOutput = false) {
+                                              AggregationMethod method, GroupedAggregationResult& out,
+                                              bool compactOutput) {
     const size_t N = partials[0]->sortedTimestamps.size();
     const size_t K = partials.size();
 
-    outTs = std::move(partials[0]->sortedTimestamps);
-    outVals = std::move(partials[0]->sortedValues);
-    if (!compactOutput)
-        outCounts.assign(N, K);  // Each output point aggregates K input points
-
-    for (size_t s = 1; s < K; ++s) {
+    std::vector<const double*> srcs(K);
+    for (size_t s = 0; s < K; ++s) {
         assert(partials[s]->sortedValues.size() == N);
-        const double* src = partials[s]->sortedValues.data();
-        double* dst = outVals.data();
+        srcs[s] = partials[s]->sortedValues.data();
+    }
 
-        // Element-wise fold, in yield-bounded segments.  Within a segment the
-        // loops stay branch-free so GCC -O3 auto-vectorizes them well (Highway
-        // SIMD dispatch overhead negates benefit for simple add/min/max —
-        // measured: no improvement over auto-vectorized scalar).
-        for (size_t seg = 0; seg < N; seg += kYieldChunkPoints) {
-            const size_t end = std::min(seg + kYieldChunkPoints, N);
+    const uint64_t* tsPtr = partials[0]->sortedTimestamps.data();
+    double* compactDst = nullptr;
+    AggregatedPoint* pointsDst = nullptr;
+    if (compactOutput) {
+        out.rawTimestamps = std::move(partials[0]->sortedTimestamps);
+        out.rawValues = std::move(partials[0]->sortedValues);
+        srcs[0] = out.rawValues.data();
+        tsPtr = out.rawTimestamps.data();
+        compactDst = out.rawValues.data();
+    } else {
+        out.points.resize(N);
+        pointsDst = out.points.data();
+    }
+
+    const size_t segStep = std::max<size_t>(2048, kYieldChunkPoints / std::max<size_t>(1, K));
+    for (size_t seg = 0; seg < N; seg += segStep) {
+        const size_t end = std::min(seg + segStep, N);
+        foldAlignedRawTile(srcs.data(), K, method, tsPtr, seg, end, compactDst, pointsDst);
+        co_await seastar::coroutine::maybe_yield();
+    }
+}
+
+// Non-coroutine bucketed fold chunk for createPartialAggregations (interval > 0).
+// Caches the active bucket range and state pointer, eliminates per-point 64-bit
+// integer division and BucketMap lookups on same-bucket runs, and dispatches
+// contiguous same-bucket runs >= 8 points to SIMD reductions.
+[[gnu::noinline]] static void foldBucketedSeriesChunk(const uint64_t* ts, const double* vals, size_t begin, size_t end,
+                                                      uint64_t interval, uint64_t bucketAnchor,
+                                                      AggregationMethod method, BucketStateMap& bucketStates,
+                                                      size_t& totalPoints) {
+    const bool needsRaw = (method == AggregationMethod::EXACT_MEDIAN || method == AggregationMethod::MEDIAN);
+    uint64_t curBucket = 0;
+    bool haveBucket = false;
+    AggregationState* curState = nullptr;
+
+    size_t i = begin;
+    while (i < end) {
+        const uint64_t t = ts[i];
+        uint64_t bucket;
+        if (haveBucket && t >= curBucket && (t - curBucket) < interval) [[likely]] {
+            bucket = curBucket;
+        } else if (haveBucket && curBucket + interval > curBucket && t >= curBucket + interval &&
+                   (t - (curBucket + interval)) < interval) [[likely]] {
+            bucket = curBucket + interval;
+        } else {
+            const uint64_t rel = t >= bucketAnchor ? t - bucketAnchor : 0;
+            bucket = bucketAnchor + (rel / interval) * interval;
+        }
+
+        if (!haveBucket || bucket != curBucket) {
+            curBucket = bucket;
+            curState = &bucketStates[bucket];
+            haveBucket = true;
+        }
+
+        size_t j = i + 1;
+        if (t >= curBucket) [[likely]] {
+            while (j < end && ts[j] >= curBucket && (ts[j] - curBucket) < interval) {
+                ++j;
+            }
+        }
+        const size_t n = j - i;
+        totalPoints += n;
+
+        if (needsRaw) {
+            curState->collectRaw = true;
+            for (size_t k = i; k < j; ++k) {
+                curState->addValue(vals[k], ts[k]);
+            }
+        } else if (n >= 8 && !std::isnan(vals[i])) {
+            const double* vdata = vals + i;
+            bool handled = false;
             switch (method) {
                 case AggregationMethod::AVG:
-                case AggregationMethod::SUM:
-                    for (size_t i = seg; i < end; ++i)
-                        dst[i] += src[i];
+                case AggregationMethod::SUM: {
+                    const double simdSum = simd::SimdAggregator::calculateSum(vdata, n);
+                    if (!std::isnan(simdSum)) [[likely]] {
+                        const double y = simdSum - curState->sumCompensation;
+                        const double tmp = curState->sum + y;
+                        curState->sumCompensation = std::isfinite(tmp) ? (tmp - curState->sum) - y : 0.0;
+                        curState->sum = tmp;
+                        curState->count += n;
+                        curState->mean =
+                            (curState->sum + curState->sumCompensation) / static_cast<double>(curState->count);
+                        handled = true;
+                    }
                     break;
-                case AggregationMethod::COUNT:
-                    // COUNT only needs to track the number of contributing partials
-                    // per point (handled via outCounts), not accumulate values.
+                }
+                case AggregationMethod::COUNT: {
+                    if (!std::isnan(simd::SimdAggregator::calculateSum(vdata, n))) [[likely]] {
+                        curState->count += n;
+                        handled = true;
+                    }
                     break;
-                case AggregationMethod::MIN:
-                    for (size_t i = seg; i < end; ++i)
-                        dst[i] = std::min(dst[i], src[i]);
+                }
+                case AggregationMethod::MIN: {
+                    const double simdMin = simd::SimdAggregator::calculateMin(vdata, n);
+                    if (!std::isnan(simdMin)) [[likely]] {
+                        curState->min = std::min(curState->min, simdMin);
+                        curState->count += n;
+                        handled = true;
+                    }
                     break;
-                case AggregationMethod::MAX:
-                    for (size_t i = seg; i < end; ++i)
-                        dst[i] = std::max(dst[i], src[i]);
+                }
+                case AggregationMethod::MAX: {
+                    const double simdMax = simd::SimdAggregator::calculateMax(vdata, n);
+                    if (!std::isnan(simdMax)) [[likely]] {
+                        curState->max = std::max(curState->max, simdMax);
+                        curState->count += n;
+                        handled = true;
+                    }
                     break;
-                case AggregationMethod::LATEST:
-                    // Keep existing value (both partials have same timestamp)
+                }
+                case AggregationMethod::SPREAD: {
+                    const double simdMin = simd::SimdAggregator::calculateMin(vdata, n);
+                    const double simdMax = simd::SimdAggregator::calculateMax(vdata, n);
+                    if (!std::isnan(simdMin) && !std::isnan(simdMax)) [[likely]] {
+                        curState->min = std::min(curState->min, simdMin);
+                        curState->max = std::max(curState->max, simdMax);
+                        curState->count += n;
+                        handled = true;
+                    }
                     break;
-                case AggregationMethod::FIRST:
-                    break;
-                // These methods require full AggregationState; should not reach here.
-                case AggregationMethod::SPREAD:
-                case AggregationMethod::STDDEV:
-                case AggregationMethod::STDVAR:
-                case AggregationMethod::MEDIAN:
-                case AggregationMethod::EXACT_MEDIAN:
-                    throw std::logic_error("foldAlignedRawValues called for unsupported method");
+                }
                 default:
-                    throw std::logic_error("foldAlignedRawValues called for unknown method");
+                    break;
             }
-            co_await seastar::coroutine::maybe_yield();
+            if (!handled) {
+                for (size_t k = i; k < j; ++k) {
+                    curState->addValueForMethod(vals[k], ts[k], method);
+                }
+            }
+        } else {
+            for (size_t k = i; k < j; ++k) {
+                curState->addValueForMethod(vals[k], ts[k], method);
+            }
         }
+        i = j;
     }
 }
 
@@ -1070,25 +1235,16 @@ seastar::future<std::vector<PartialAggregationResult>> Aggregator::createPartial
                 }
             }
 
-            // Bucketed aggregation - accumulate into AggregationState per bucket.
-            // MEDIAN and EXACT_MEDIAN both use addValue with collectRaw=true.
-            const bool needsRaw = (method == AggregationMethod::EXACT_MEDIAN || method == AggregationMethod::MEDIAN);
-            for (size_t i = 0; i < timestamps.size(); ++i) {
-                // anchor == 0 is the epoch grid; a non-zero anchor shifts to
-                // start-aligned buckets.  Range filtering guarantees
-                // ts >= anchor; clamp defensively regardless.
-                const uint64_t rel = timestamps[i] >= bucketAnchor ? timestamps[i] - bucketAnchor : 0;
-                uint64_t bucketTime = bucketAnchor + (rel / interval) * interval;
-                auto& state = partial.bucketStates[bucketTime];
-                state.collectRaw = needsRaw;
-                state.addValue(doubleValues[i], timestamps[i]);
-                partial.totalPoints++;
-
-                if (++pointsSinceYield >= kYieldChunkPoints) {
+            // Bucketed aggregation - accumulate into AggregationState per bucket
+            // via a non-coroutine SIMD-aware chunk helper.
+            const size_t nPoints = timestamps.size();
+            for (size_t pos = 0; pos < nPoints; pos += kYieldChunkPoints) {
+                const size_t chunkEnd = std::min(pos + kYieldChunkPoints, nPoints);
+                foldBucketedSeriesChunk(timestamps.data(), doubleValues.data(), pos, chunkEnd, interval, bucketAnchor,
+                                        method, partial.bucketStates, partial.totalPoints);
+                pointsSinceYield += (chunkEnd - pos);
+                if (pointsSinceYield >= kYieldChunkPoints) {
                     pointsSinceYield = 0;
-                    // `partial` and the iteration state survive the suspension:
-                    // everything lives in this coroutine's frame, and the map is
-                    // only mutated from this coroutine.
                     co_await seastar::coroutine::maybe_yield();
                 }
             }
@@ -1618,57 +1774,20 @@ seastar::future<std::vector<GroupedAggregationResult>> Aggregator::mergePartialA
                     } else {
                         // Multiple partials — use O(KN log K) N-way merge.
                         // Fast path: if all partials share identical timestamps,
-                        // use element-wise SIMD fold (O(N), zero merge overhead).
-                        std::vector<uint64_t> mergedTs;
-                        std::vector<double> mergedVals;
-                        std::vector<size_t> mergedCounts;
-
+                        // use L1d-tiled element-wise fold (O(N), zero merge overhead,
+                        // fused finalization).
                         const bool aligned =
                             allTimestampsIdentical(groupPartials) && !co_await anyRawNaN(groupPartials);
                         if (aligned) {
-                            co_await foldAlignedRawValues(groupPartials, method, mergedTs, mergedVals, mergedCounts,
-                                                          compactOutput);
+                            co_await foldAlignedRawValues(groupPartials, method, groupedResult, compactOutput);
                         } else if (!compactOutput) {
                             co_await nWayMergeRawPoints(groupPartials, method, groupedResult.points);
                         } else {
+                            std::vector<uint64_t> mergedTs;
+                            std::vector<double> mergedVals;
+                            std::vector<size_t> mergedCounts;
                             co_await nWayMergeRawValues(groupPartials, method, mergedTs, mergedVals, mergedCounts,
                                                         compactOutput);
-                        }
-
-                        const bool emitAlignedToPoints = aligned && !compactOutput;
-                        if (emitAlignedToPoints)
-                            groupedResult.points.reserve(mergedTs.size());
-                        // Non-aligned !compactOutput already emitted directly into
-                        // groupedResult.points; compact heap output is already final.
-                        // An aligned raw fold has a constant contributor count,
-                        // needed only for AVG normalization or COUNT values.
-                        const bool needsFinalization =
-                            emitAlignedToPoints ||
-                            (aligned && (method == AggregationMethod::AVG || method == AggregationMethod::COUNT));
-                        for (size_t i = 0; needsFinalization && i < mergedTs.size(); ++i) {
-                            const size_t count = compactOutput ? groupPartials.size() : mergedCounts[i];
-                            double finalValue = mergedVals[i];
-                            if (count == 0) [[unlikely]] {
-                                // Every contribution at this timestamp was NaN:
-                                // the value slot already holds NaN and no method
-                                // computes over an empty set (getValue() on a
-                                // count-0 state is NaN) — COUNT included.
-                                finalValue = std::numeric_limits<double>::quiet_NaN();
-                            } else if (method == AggregationMethod::AVG && count > 1) {
-                                finalValue /= count;
-                            } else if (method == AggregationMethod::COUNT) {
-                                finalValue = static_cast<double>(count);
-                            }
-                            if (compactOutput)
-                                mergedVals[i] = finalValue;
-                            else
-                                groupedResult.points.push_back({mergedTs[i], finalValue, count});
-                            if (++sinceYield >= kYieldChunkPoints) {
-                                sinceYield = 0;
-                                co_await seastar::coroutine::maybe_yield();
-                            }
-                        }
-                        if (compactOutput) {
                             groupedResult.rawTimestamps = std::move(mergedTs);
                             groupedResult.rawValues = std::move(mergedVals);
                         }

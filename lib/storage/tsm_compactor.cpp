@@ -707,6 +707,7 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
     };
 
     // Helper lambda: check tombstone + TTL for a single point, append if valid
+    size_t tombstoneIdx = 0;
     auto processPoint = [&](uint64_t ts, const T& val) {
         result.pointsRead++;
 
@@ -716,24 +717,19 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
             return;
         }
 
-        // Check tombstones
-        bool isTombstoned = false;
-        if (!tombstoneRanges.empty()) {
-            auto it = std::upper_bound(
-                tombstoneRanges.begin(), tombstoneRanges.end(), ts,
-                [](uint64_t timestamp, const std::pair<uint64_t, uint64_t>& range) { return timestamp < range.first; });
-
-            if (it != tombstoneRanges.begin()) {
-                --it;
-                const auto& [startTime, endTime] = *it;
-                if (ts >= startTime && ts < endTime) {
-                    isTombstoned = true;
-                }
+        // Check tombstones using a monotonic cursor (falls back to upper_bound
+        // only if timestamps ever move backwards across non-monotonic inputs).
+        if (!tombstoneRanges.empty()) [[unlikely]] {
+            if (tombstoneIdx > 0 && ts < tombstoneRanges[tombstoneIdx - 1].second) {
+                tombstoneIdx = 0;
             }
-        }
-
-        if (isTombstoned) {
-            return;
+            while (tombstoneIdx < tombstoneRanges.size() && tombstoneRanges[tombstoneIdx].second <= ts) {
+                ++tombstoneIdx;
+            }
+            if (tombstoneIdx < tombstoneRanges.size() && ts >= tombstoneRanges[tombstoneIdx].first &&
+                ts < tombstoneRanges[tombstoneIdx].second) {
+                return;
+            }
         }
 
         // Deduplicate (last-write-wins). The bulk mergers already emit one
@@ -759,8 +755,10 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
             timestar::compactor_log.warn("Skipping null block pointer for series {}", seriesId.toHex());
             return;
         }
-        for (size_t i = 0; i < block->timestamps.size(); i++) {
-            processPoint(block->timestamps.at(i), block->values.at(i));
+        const size_t n = block->timestamps.size();
+        const auto* tsData = block->timestamps.data();
+        for (size_t i = 0; i < n; i++) {
+            processPoint(tsData[i], block->values[i]);
         }
     };
 

@@ -3542,41 +3542,116 @@ void appendFastProjectedOrWireItem(std::string& out, std::string_view payload, c
     }
 }
 
+// Parallel shard-side BatchGetItem: groups keys by owning shard, reads via
+// tryGetView (zero-coroutine when cached), and transcodes/projects each shard's
+// items directly into a single comma-separated wire JSON fragment in parallel.
 seastar::future<Response> runFastBatchGet(seastar::sharded<DocStore>& stores, SchemaPtr schema, std::string tableName,
                                           std::vector<ItemKey> keys, std::vector<std::string> projOwned) {
     try {
-        TableOps ops(stores);
-        std::vector<std::pair<const TableSchema*, const ItemKey*>> batchKeys;
-        batchKeys.reserve(keys.size());
-        for (const auto& k : keys) {
-            batchKeys.emplace_back(schema.get(), &k);
-        }
-        auto fetched = co_await ops.batchGet(batchKeys);
-        size_t est = 64 + tableName.size();
-        for (const auto& f : fetched) {
-            if (f) {
-                est += projOwned.empty() ? (f->size() * 2 + 16) : 128;
-            }
-        }
         std::array<std::string_view, 8> projViews;
         for (size_t i = 0; i < projOwned.size(); ++i) {
             projViews[i] = projOwned[i];
         }
+        const size_t projCount = projOwned.size();
+        const unsigned nShards = timestar::shardCount();
+
+        auto encodeShard = [schemaPtr = schema.get(), projPtr = projViews.data(), projCount](
+                               DocStore& store, const std::vector<const ItemKey*>& shardKeys) -> seastar::future<std::string> {
+            auto& tables = store.tables();
+            std::string frag;
+            frag.reserve(shardKeys.size() * (projCount == 0 ? 512 : 96));
+            bool first = true;
+            bool allCached = true;
+            for (const ItemKey* k : shardKeys) {
+                std::string_view payload;
+                bool found = false;
+                if (!tables.tryGetView(*schemaPtr, k->key, payload, found)) {
+                    allCached = false;
+                    break;
+                }
+                if (!found) {
+                    continue;
+                }
+                if (!first) {
+                    frag.push_back(',');
+                }
+                first = false;
+                appendFastProjectedOrWireItem(frag, payload, projPtr, projCount);
+            }
+            if (allCached) {
+                return seastar::make_ready_future<std::string>(std::move(frag));
+            }
+            return [](TableStore& ts, const TableSchema* s, const std::vector<const ItemKey*>& ks,
+                      const std::string_view* pNames, size_t pCount) -> seastar::future<std::string> {
+                std::string out;
+                out.reserve(ks.size() * (pCount == 0 ? 512 : 96));
+                bool firstItem = true;
+                for (const ItemKey* k : ks) {
+                    const auto stored = co_await ts.get(*s, *k);
+                    if (!stored) {
+                        continue;
+                    }
+                    if (!firstItem) {
+                        out.push_back(',');
+                    }
+                    firstItem = false;
+                    appendFastProjectedOrWireItem(out, *stored, pNames, pCount);
+                }
+                co_return out;
+            }(tables, schemaPtr, shardKeys, projPtr, projCount);
+        };
+
+        struct ShardGroup {
+            unsigned shard = 0;
+            std::vector<const ItemKey*> items;
+            std::string fragment;
+        };
+        std::vector<ShardGroup> groups;
+        groups.reserve(std::min<size_t>(nShards, keys.size()));
+        for (const auto& k : keys) {
+            const unsigned s = TableOps::shardOf(k);
+            auto it = std::find_if(groups.begin(), groups.end(), [s](const ShardGroup& g) { return g.shard == s; });
+            if (it == groups.end()) {
+                groups.push_back(ShardGroup{s, {}, {}});
+                it = groups.end() - 1;
+                it->items.reserve((keys.size() + nShards - 1) / std::max(1u, nShards));
+            }
+            it->items.push_back(&k);
+        }
+
+        if (groups.size() == 1) {
+            groups[0].fragment = co_await stores.invoke_on(
+                groups[0].shard, [&encodeShard, &items = groups[0].items](DocStore& store) {
+                    return encodeShard(store, items);
+                });
+        } else {
+            co_await seastar::parallel_for_each(groups, [&stores, &encodeShard](ShardGroup& g) {
+                return stores
+                    .invoke_on(g.shard,
+                               [&encodeShard, &items = g.items](DocStore& store) { return encodeShard(store, items); })
+                    .then([&g](std::string frag) { g.fragment = std::move(frag); });
+            });
+        }
+
+        size_t totalBytes = 64 + tableName.size();
+        for (const auto& g : groups) {
+            totalBytes += g.fragment.size() + 1;
+        }
         Response r;
-        r.body.reserve(est);
+        r.body.reserve(totalBytes);
         r.body = "{\"Responses\":{";
         appendJsonString(r.body, tableName);
         r.body.append(":[");
-        bool first = true;
-        for (const auto& f : fetched) {
-            if (!f) {
+        bool firstFrag = true;
+        for (const auto& g : groups) {
+            if (g.fragment.empty()) {
                 continue;
             }
-            if (!first) {
+            if (!firstFrag) {
                 r.body.push_back(',');
             }
-            first = false;
-            appendFastProjectedOrWireItem(r.body, *f, projViews.data(), projOwned.size());
+            firstFrag = false;
+            r.body.append(g.fragment);
         }
         r.body.append("]},\"UnprocessedKeys\":{}}");
         co_return r;
@@ -3640,7 +3715,11 @@ Response formatFastSimpleQueryResponse(const TableSchema& schema, const IndexDef
         if (count > 0) {
             r.body.push_back(',');
         }
-        appendFastProjectedOrWireItem(r.body, page.itemOf(entry), projNames, projCount);
+        if (entry.alreadyWire) {
+            r.body.append(page.itemOf(entry));
+        } else {
+            appendFastProjectedOrWireItem(r.body, page.itemOf(entry), projNames, projCount);
+        }
         ++count;
     }
     char numBuf[32];
@@ -3669,9 +3748,23 @@ Response formatFastSimpleQueryResponse(const TableSchema& schema, const IndexDef
 seastar::future<Response> runFastSimpleQuery(seastar::sharded<DocStore>& stores, SchemaPtr schema, ReadPlan plan,
                                              std::vector<std::string> projOwned = {}) {
     try {
+        std::array<std::string_view, 8> projViews;
+        for (size_t i = 0; i < projOwned.size(); ++i) {
+            projViews[i] = projOwned[i];
+        }
         plan.request.schema = schema.get();
         plan.request.filter = nullptr;
         plan.request.wantItems = true;
+        if (!projOwned.empty()) {
+            plan.request.projectTopLevel = projViews.data();
+            plan.request.projectTopLevelCount = projOwned.size();
+        } else if (!plan.shard) {
+            // For multi-shard fan-out reads (index queries / Scans), encode
+            // matched items to wire JSON in parallel on each owning shard.
+            // Single-shard remote queries keep the 2-shard scan+transcode
+            // pipeline (owning shard scans while coordinator transcodes).
+            plan.request.encodeToWire = true;
+        }
         ReadResult result;
         if (plan.shard && *plan.shard == seastar::this_shard_id()) {
             ReadPage page = co_await stores.local().tables().read(plan.request, true);
@@ -3688,13 +3781,11 @@ seastar::future<Response> runFastSimpleQuery(seastar::sharded<DocStore>& stores,
         if (result.noSuchTable) {
             tableNotFound();
         }
-        std::array<std::string_view, 8> projViews;
-        for (size_t i = 0; i < projOwned.size(); ++i) {
-            projViews[i] = projOwned[i];
-        }
         Response r;
         uint64_t count = 0;
-        r.body.reserve(projOwned.empty() ? (result.itemArena.size() * 2 + 128) : (result.entries.size() * 96 + 128));
+        const bool allWire = plan.request.encodeToWire || !projOwned.empty();
+        r.body.reserve(allWire ? (result.itemArena.size() + result.entries.size() + 128)
+                               : (result.itemArena.size() * 2 + 128));
         r.body.append("{\"Items\":[");
         for (const auto& entry : result.entries) {
             if (!entry.matched) {
@@ -3703,7 +3794,11 @@ seastar::future<Response> runFastSimpleQuery(seastar::sharded<DocStore>& stores,
             if (count > 0) {
                 r.body.push_back(',');
             }
-            appendFastProjectedOrWireItem(r.body, result.itemOf(entry), projViews.data(), projOwned.size());
+            if (entry.alreadyWire) {
+                r.body.append(result.itemOf(entry));
+            } else {
+                appendFastProjectedOrWireItem(r.body, result.itemOf(entry), projViews.data(), projOwned.size());
+            }
             ++count;
         }
         char numBuf[32];
@@ -3857,8 +3952,24 @@ seastar::future<Response> finishFastBatchWriteLocal(seastar::future<std::vector<
     }
 }
 
+thread_local std::vector<std::vector<OwnedBatchWriteItem>> g_bwOwnedPool;
+
 seastar::future<Response> runFastBatchWrite(seastar::sharded<DocStore>& stores, SchemaPtr schema,
                                             std::vector<OwnedBatchWriteItem> items, bool allLocal) {
+    struct RecycleGuard {
+        std::vector<OwnedBatchWriteItem>& vec;
+        ~RecycleGuard() {
+            if (g_bwOwnedPool.size() < 64 && vec.capacity() <= 128) {
+                for (auto& it : vec) {
+                    it.storedItem.clear();
+                    it.item.map.clear();
+                    it.key.key.clear();
+                    it.key.partition.clear();
+                }
+                g_bwOwnedPool.push_back(std::move(vec));
+            }
+        }
+    } recycleGuard{items};
     try {
         std::vector<WriteRequest> reqs(items.size());
         std::vector<const WriteRequest*> reqPtrs;
@@ -3866,7 +3977,11 @@ seastar::future<Response> runFastBatchWrite(seastar::sharded<DocStore>& stores, 
         for (size_t i = 0; i < items.size(); ++i) {
             reqs[i].kind = items[i].kind;
             reqs[i].schema = schema.get();
-            reqs[i].key = std::move(items[i].key);
+            // Swap (not move-destroy) key buffers so reqs[i] borrows them and
+            // returns their heap capacity back into items[i] before recycling.
+            reqs[i].key.vshard = items[i].key.vshard;
+            reqs[i].key.key.swap(items[i].key.key);
+            reqs[i].key.partition.swap(items[i].key.partition);
             if (items[i].kind == WriteRequest::Kind::Put) {
                 reqs[i].item = &items[i].item;
                 reqs[i].storedItem = &items[i].storedItem;
@@ -3875,6 +3990,10 @@ seastar::future<Response> runFastBatchWrite(seastar::sharded<DocStore>& stores, 
         }
         const std::vector<WriteOutcome> outcomes = allLocal ? co_await stores.local().tables().batchWrite(reqPtrs)
                                                             : co_await TableOps(stores).batchWrite(reqPtrs);
+        for (size_t i = 0; i < items.size(); ++i) {
+            items[i].key.key.swap(reqs[i].key.key);
+            items[i].key.partition.swap(reqs[i].key.partition);
+        }
         for (const auto& outcome : outcomes) {
             if (outcome.status != WriteStatus::Ok) {
                 (void)writeResponse(outcome);
@@ -4397,17 +4516,29 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                             }
                         }
                         std::vector<OwnedBatchWriteItem> owned;
-                        owned.reserve(bw.opCount);
+                        if (!g_bwOwnedPool.empty()) {
+                            owned = std::move(g_bwOwnedPool.back());
+                            g_bwOwnedPool.pop_back();
+                        }
+                        owned.resize(bw.opCount);
                         for (size_t i = 0; i < bw.opCount; ++i) {
-                            OwnedBatchWriteItem item;
+                            auto& item = owned[i];
                             item.kind = bwReqScratch[i].kind;
-                            item.key = bwReqScratch[i].key;
+                            item.key.vshard = bwReqScratch[i].key.vshard;
+                            item.key.key.assign(bwReqScratch[i].key.key);
+                            item.key.partition.assign(bwReqScratch[i].key.partition);
                             if (!bw.ops[i].isDelete) {
-                                item.item = std::move(bwAttrScratch[i]);
-                                bwAttrScratch[i] = AttrValue::ofMap();
-                                item.storedItem = std::move(liftedScratch.items[bw.ops[i].itemPos].stored);
+                                // Swap rather than move-destroy so pooled buffers stay warm in
+                                // both bwAttrScratch/liftedPool and g_bwOwnedPool.
+                                item.item.type = AttrType::Map;
+                                item.item.map.swap(bwAttrScratch[i].map);
+                                bwAttrScratch[i].map.clear();
+                                item.storedItem.swap(liftedScratch.items[bw.ops[i].itemPos].stored);
+                                liftedScratch.items[bw.ops[i].itemPos].stored.clear();
+                            } else {
+                                item.item.map.clear();
+                                item.storedItem.clear();
                             }
-                            owned.push_back(std::move(item));
                         }
                         return runFastBatchWrite(*store_, std::move(schema), std::move(owned), allLocal);
                     }

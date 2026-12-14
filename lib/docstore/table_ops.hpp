@@ -63,12 +63,17 @@ struct ReadResult {
     bool noSuchTable = false;
     std::vector<ReadEntry> entries;  // evaluated items (or matched-only on single shard), in order
     std::string itemArena;           // contiguous backing store for entry payloads
+    std::string orderArena;          // contiguous backing store for entry order keys
     uint64_t scannedCount = 0;       // total non-expired items evaluated
     std::string lastOrder;           // set when truncated == true: order key of the last evaluated item
     bool truncated = false;          // more may follow; resume after lastOrder
 
     std::string_view itemOf(const ReadEntry& e) const noexcept {
         return std::string_view(itemArena).substr(e.itemOffset, e.itemLen);
+    }
+
+    std::string_view orderOf(const ReadEntry& e) const noexcept {
+        return std::string_view(orderArena).substr(e.orderOffset, e.orderLen);
     }
 };
 

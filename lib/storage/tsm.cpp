@@ -1620,17 +1620,37 @@ seastar::future<> TSM::readBlockBatch(const BlockBatch& batch, uint64_t startTim
     // shared large reads (series regions sit back to back in the file).
     auto batchBuf = co_await coalescedDmaRead(batch.startOffset, batch.totalSize);
 
-    // Decode all blocks in this batch into a single flat TSMBlock.
-    // Blocks within a batch are contiguous and sorted by offset (= time order),
-    // so appending sequentially produces sorted output.
+    // Pre-scan block headers already in batchBuf to reserve exact output capacity
+    // once, avoiding repeated geometric reallocations across multi-block batches.
+    size_t reservePoints = 0;
+    {
+        uint32_t off = 0;
+        for (const auto& block : batch.blocks) {
+            if (block.minTime >= startTime && block.maxTime <= endTime && block.size >= BLOCK_HEADER_SIZE) {
+                uint32_t tsSize = 0;
+                uint32_t tsBytes = 0;
+                std::memcpy(&tsSize, batchBuf.get() + off + 1, sizeof(tsSize));
+                std::memcpy(&tsBytes, batchBuf.get() + off + 5, sizeof(tsBytes));
+                if (tsBytes <= block.size - BLOCK_HEADER_SIZE && timestampCountIsPlausible(tsSize, tsBytes)) {
+                    reservePoints += tsSize;
+                }
+            }
+            off += block.size;
+        }
+    }
+
     auto flatBlock = std::make_unique<TSMBlock<T>>(0);
+    if (reservePoints > 0) {
+        flatBlock->timestamps.reserve(reservePoints);
+        flatBlock->values.reserve(reservePoints);
+    }
 
     uint32_t bufferOffset = 0;
     for (const auto& block : batch.blocks) {
         // Fully-contained blocks (index bounds prove every point passes the time
         // filter) decode with sentinel bounds — hits the branch-free timestamp
         // decode fast path with identical results.
-        const bool fullyContained = block.minTime >= startTime && block.maxTime < endTime;
+        const bool fullyContained = block.minTime >= startTime && block.maxTime <= endTime;
         decodeBlockFlat<T>(batchBuf.get() + bufferOffset, block.size, fullyContained ? 0 : startTime,
                            fullyContained ? UINT64_MAX : endTime, flatBlock->timestamps, flatBlock->values, stringDict);
         bufferOffset += block.size;

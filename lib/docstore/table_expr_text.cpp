@@ -756,12 +756,19 @@ bool projectTopLevelTextToWire(std::string& out, std::string_view stored, const 
     Members::Member m;
     out.push_back('{');
     bool first = true;
+    // Track which requested names have been found so we can stop scanning the
+    // stored canonical object (unique top-level keys) as soon as every requested
+    // attribute has been emitted.
+    uint64_t remainingMask = (count > 0 && count <= 64) ? (count == 64 ? ~uint64_t{0} : ((uint64_t{1} << count) - 1)) : 0;
+    const bool canEarlyStop = (count > 0 && count <= 64);
     while (members.next(m)) {
         bool selected = false;
         for (size_t i = 0; i < count; ++i) {
             if (sameName(names[i], m.key)) {
                 selected = true;
-                break;
+                if (canEarlyStop) {
+                    remainingMask &= ~(uint64_t{1} << i);
+                }
             }
         }
         if (!selected) {
@@ -775,6 +782,10 @@ bool projectTopLevelTextToWire(std::string& out, std::string_view stored, const 
         if (!storedValueToWire(out, m.value)) {
             out.resize(mark);
             return false;
+        }
+        if (canEarlyStop && remainingMask == 0) {
+            out.push_back('}');
+            return true;
         }
     }
     if (!members.endedCleanly()) {

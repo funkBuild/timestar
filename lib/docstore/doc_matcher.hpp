@@ -52,6 +52,12 @@ public:
         // For a bare string condition: its canonical escaped inner bytes
         // (without quotes), enabling direct byte comparison without unescaping.
         std::optional<std::string> canonicalBareString;
+        // For numeric range/equality operator conditions on a property key:
+        // `"<last segment>":` needle + pre-extracted numeric bounds, allowing
+        // SIMD substring scan + inline number check to reject non-matching
+        // documents without walking preceding JSON fields.
+        std::string keyColonNeedle;
+        std::vector<std::pair<MatchOp, double>> numericOps;
     };
 
     // Validates and compiles a query. The error string is a client error (HTTP 400).
@@ -97,6 +103,7 @@ private:
     std::vector<std::string> needles_;
     std::optional<std::string> pinnedId_;
     bool rawCapable_ = true;  // every condition is rawSimple
+    bool hasNumericPrefilter_ = false;
     bool pinnedIdOnly_ = false;
     bool pinnedIdPlain_ = false;
 

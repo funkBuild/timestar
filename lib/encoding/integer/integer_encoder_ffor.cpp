@@ -231,22 +231,23 @@ void encodeBlock(const uint64_t* values, size_t count, AlignedBuffer& buf, uint6
 
     uint8_t bw_full = bitsForRange(max_val - min_val);
 
-    // 2. Build per-value bit-width histogram (relative to min), 4x unrolled
-    //    to hide lzcnt/load latency.
-    std::array<uint16_t, 65> bw_hist{};
+    // 2. Build per-value bit-width histogram (relative to min) using 4 independent
+    //    banks to eliminate store-to-load forwarding stalls when adjacent deltas
+    //    share the same bit-width (common for sorted timestamps).
+    std::array<uint16_t, 65> h0{}, h1{}, h2{}, h3{};
     size_t hi = 0;
     for (; hi + 4 <= count; hi += 4) {
-        const uint8_t b0 = static_cast<uint8_t>(std::bit_width(values[hi] - min_val));
-        const uint8_t b1 = static_cast<uint8_t>(std::bit_width(values[hi + 1] - min_val));
-        const uint8_t b2 = static_cast<uint8_t>(std::bit_width(values[hi + 2] - min_val));
-        const uint8_t b3 = static_cast<uint8_t>(std::bit_width(values[hi + 3] - min_val));
-        bw_hist[b0]++;
-        bw_hist[b1]++;
-        bw_hist[b2]++;
-        bw_hist[b3]++;
+        h0[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
+        h1[static_cast<uint8_t>(std::bit_width(values[hi + 1] - min_val))]++;
+        h2[static_cast<uint8_t>(std::bit_width(values[hi + 2] - min_val))]++;
+        h3[static_cast<uint8_t>(std::bit_width(values[hi + 3] - min_val))]++;
     }
     for (; hi < count; ++hi) {
-        bw_hist[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
+        h0[static_cast<uint8_t>(std::bit_width(values[hi] - min_val))]++;
+    }
+    std::array<uint16_t, 65> bw_hist;
+    for (size_t k = 0; k < 65; ++k) {
+        bw_hist[k] = static_cast<uint16_t>(h0[k] + h1[k] + h2[k] + h3[k]);
     }
 
     // 3. Suffix sum: suffix[k] = number of values needing > k bits.
@@ -613,8 +614,9 @@ void encodeImpl(std::span<const uint64_t> values, AlignedBuffer& buf) {
     auto& zigzag = scratch.zigzag;
     zigzag.resize(BS);  // ensure capacity; only reallocates on first call
 
-    // Estimate: header + base + worst-case packed data per block
-    buf.reserve(buf.size() + num_blocks * (16 + BS * 8));
+    // Estimate: header + ~4 bytes/value (covers typical sorted timestamps without
+    // over-allocating 8 MB up front; AlignedBuffer::reserve grows geometrically if wider).
+    buf.reserve(buf.size() + num_blocks * (16 + BS * 4));
 
     // State carried across blocks for delta-of-delta encoding.
     // `val_idx` tracks our position in the input values array.

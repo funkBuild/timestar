@@ -1446,11 +1446,34 @@ seastar::future<std::pair<bool, std::vector<WriteOutcome>>> TableStore::transact
     co_return std::make_pair(committed, std::move(outcomes));
 }
 
+inline void appendPageItem(ReadPage& page, ReadEntry& entry, const ReadRequest& request, std::string_view payload) {
+    entry.itemOffset = static_cast<uint32_t>(page.itemArena.size());
+    if (request.projectTopLevel && request.projectTopLevelCount > 0) {
+        if (projectTopLevelTextToWire(page.itemArena, payload, request.projectTopLevel, request.projectTopLevelCount)) {
+            entry.itemLen = static_cast<uint32_t>(page.itemArena.size() - entry.itemOffset);
+            entry.alreadyWire = true;
+            return;
+        }
+    } else if (request.encodeToWire) {
+        if (storedItemToWire(page.itemArena, payload)) {
+            entry.itemLen = static_cast<uint32_t>(page.itemArena.size() - entry.itemOffset);
+            entry.alreadyWire = true;
+            return;
+        }
+    }
+    entry.alreadyWire = false;
+    entry.itemLen = static_cast<uint32_t>(payload.size());
+    page.itemArena.append(payload);
+}
+
 bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, ReadPage& page) {
-    // Only use the synchronous scan for bounded reads (e.g. Limit <= 256):
-    // unbounded multi-thousand-row scans may hit Seastar's preemption quota
-    // mid-scan and would otherwise discard work and restart on readSlow().
-    if (request.index || request.limit == 0 || request.limit > 256) {
+    // Only use the synchronous scan for bounded table reads (Limit <= 256) or
+    // index queries (which typically touch small partitions and bail cleanly on
+    // preemption or cache miss).
+    if (!request.index && (request.limit == 0 || request.limit > 256)) {
+        return false;
+    }
+    if (request.index && request.limit > 256) {
         return false;
     }
     if (gate_.is_closed()) {
@@ -1471,18 +1494,153 @@ bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, 
     const std::vector<std::string>& ttlPath = hasTtl ? ttlPathFor(schema, ttlScratch) : ttlScratch;
     const int64_t nowSeconds = hasTtl ? nowMs_() / 1000 : 0;
 
-    if (request.limit > 0) {
-        const size_t reserveCount = static_cast<size_t>(std::min<uint64_t>(request.limit, 1024));
-        page.entries.reserve(reserveCount);
-        if (request.wantItems) {
-            page.itemArena.reserve(std::min<size_t>(reserveCount * 320, 65536));
-        }
+    const size_t reserveCount =
+        request.limit > 0 ? static_cast<size_t>(std::min<uint64_t>(request.limit, 1024)) : size_t{32};
+    page.entries.reserve(reserveCount);
+    if (!compactUnmatched) {
+        page.orderArena.reserve(reserveCount * 32);
+    }
+    if (request.wantItems) {
+        const size_t perItem = (request.projectTopLevel && request.projectTopLevelCount > 0) ? 96 : 320;
+        page.itemArena.reserve(std::min<size_t>(reserveCount * perItem, 65536));
     }
 
     uint64_t evaluated = 0;
     uint64_t bytes = 0;
     uint64_t textFilters = 0;
     uint64_t expiredSkipped = 0;
+    uint64_t staleIndexEntries = 0;
+
+    if (request.index) {
+        std::string itemKey;
+        std::string entryFromText;
+        itemKey.reserve(64);
+        entryFromText.reserve(64);
+        bool cacheMiss = false;
+        auto onIndexRow = [&](std::string_view rowKey, std::string_view) -> bool {
+            if (!itemKeyOfIndexEntry(schema, *request.index, rowKey, itemKey)) {
+                return true;
+            }
+            std::string_view rawVal;
+            bool found = false;
+            if (!lsm_.tryGetView(itemKey, rawVal, found)) {
+                cacheMiss = true;
+                return false;
+            }
+            if (!found) {
+                ++staleIndexEntries;
+                return true;
+            }
+            const auto view = decodeValue(rawVal);
+            if (!view) {
+                throw std::runtime_error("table store: malformed item envelope");
+            }
+            AttrValue item;
+            bool parsed = false;
+            auto parse = [&] {
+                if (!parsed) {
+                    if (!parseStoredItem(view->payload, item)) {
+                        throw std::runtime_error("table store: stored item is not readable");
+                    }
+                    parsed = true;
+                }
+            };
+            std::optional<bool> filterVerdict;
+            if (forceParse_) {
+                parse();
+            } else if (request.filter) {
+                filterVerdict = request.filter->matchesText(view->payload);
+                if (filterVerdict) {
+                    ++textFilters;
+                } else {
+                    parse();
+                }
+            }
+            TextEntry verdict = TextEntry::Undecided;
+            if (!parsed) {
+                verdict = indexEntryFromText(schema, *request.index, view->payload, itemKey, entryFromText);
+            }
+            bool holds = false;
+            if (verdict == TextEntry::Undecided) {
+                parse();
+                const auto current = indexEntryKey(schema, *request.index, item, itemKey);
+                holds = current && *current == rowKey;
+            } else {
+                holds = verdict == TextEntry::Some && entryFromText == rowKey;
+            }
+            if (!holds) {
+                ++staleIndexEntries;
+                return true;
+            }
+            if (parsed) {
+                if (hasTtl && expired(schema, item)) {
+                    ++expiredSkipped;
+                    return true;
+                }
+            } else if (hasTtl) {
+                const auto ttl = raw::lookup(view->payload, ttlPath);
+                if (ttl.kind == raw::Kind::Number) {
+                    const auto seconds = raw::numberValue(ttl);
+                    if (seconds && ttlExpired(*seconds, nowSeconds)) {
+                        ++expiredSkipped;
+                        return true;
+                    }
+                }
+            }
+
+            ++evaluated;
+            bytes += view->payload.size();
+            const bool matched = !request.filter || (filterVerdict ? *filterVerdict : request.filter->matches(item));
+            const bool hitLimit = (request.limit && evaluated >= request.limit) || bytes >= request.maxBytes;
+
+            if (compactUnmatched) {
+                if (matched) {
+                    ReadEntry entry;
+                    entry.matched = true;
+                    entry.bytes = static_cast<uint32_t>(view->payload.size());
+                    if (request.wantItems) {
+                        appendPageItem(page, entry, request, view->payload);
+                    }
+                    page.entries.push_back(entry);
+                }
+                if (hitLimit) {
+                    page.more = true;
+                    page.lastOrder.assign(rowKey.substr(kIndexOrderOffset));
+                    return false;
+                }
+            } else {
+                ReadEntry entry;
+                const std::string_view order = rowKey.substr(kIndexOrderOffset);
+                page.appendOrder(entry, order);
+                entry.bytes = static_cast<uint32_t>(view->payload.size());
+                entry.matched = matched;
+                if (matched && request.wantItems) {
+                    appendPageItem(page, entry, request, view->payload);
+                }
+                page.entries.push_back(entry);
+                if (hitLimit) {
+                    page.more = true;
+                    page.lastOrder.assign(order);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const bool done = request.reverse ? lsm_.tryScanRangeReverseSync(request.start, request.end, onIndexRow)
+                                          : lsm_.tryScanRangeSync(request.start, request.end, onIndexRow);
+        if (!done || cacheMiss) {
+            page = ReadPage{};
+            return false;
+        }
+        ++stats_.reads;
+        stats_.textFilters += textFilters;
+        stats_.expiredSkipped += expiredSkipped;
+        stats_.staleIndexEntries += staleIndexEntries;
+        page.scannedCount = evaluated;
+        stats_.itemsEvaluated += evaluated;
+        return true;
+    }
 
     auto onRow = [&](std::string_view key, std::string_view value) -> bool {
         const auto view = decodeValue(value);
@@ -1537,9 +1695,9 @@ bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, 
                 entry.matched = true;
                 entry.bytes = static_cast<uint32_t>(view->payload.size());
                 if (request.wantItems) {
-                    page.appendItem(entry, view->payload);
+                    appendPageItem(page, entry, request, view->payload);
                 }
-                page.entries.push_back(std::move(entry));
+                page.entries.push_back(entry);
             }
             if (hitLimit) {
                 page.more = true;
@@ -1548,16 +1706,17 @@ bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, 
             }
         } else {
             ReadEntry entry;
-            entry.order.assign(key.substr(kItemOrderOffset));
+            const std::string_view order = key.substr(kItemOrderOffset);
+            page.appendOrder(entry, order);
             entry.bytes = static_cast<uint32_t>(view->payload.size());
             entry.matched = matched;
             if (matched && request.wantItems) {
-                page.appendItem(entry, view->payload);
+                appendPageItem(page, entry, request, view->payload);
             }
-            page.entries.push_back(std::move(entry));
+            page.entries.push_back(entry);
             if (hitLimit) {
                 page.more = true;
-                page.lastOrder = page.entries.back().order;
+                page.lastOrder.assign(order);
                 return false;
             }
         }
@@ -1579,15 +1738,13 @@ bool TableStore::tryReadSync(const ReadRequest& request, bool compactUnmatched, 
 }
 
 seastar::future<ReadPage> TableStore::read(const ReadRequest& request, bool compactUnmatched) {
-    if (!request.index) {
-        try {
-            ReadPage page;
-            if (tryReadSync(request, compactUnmatched, page)) {
-                return seastar::make_ready_future<ReadPage>(std::move(page));
-            }
-        } catch (...) {
-            return seastar::make_exception_future<ReadPage>(std::current_exception());
+    try {
+        ReadPage page;
+        if (tryReadSync(request, compactUnmatched, page)) {
+            return seastar::make_ready_future<ReadPage>(std::move(page));
         }
+    } catch (...) {
+        return seastar::make_exception_future<ReadPage>(std::current_exception());
     }
     return readSlow(request, compactUnmatched);
 }
@@ -1617,12 +1774,15 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
     // is needed, so evaluate TTL and filter directly inside the scan callback
     // without intermediate Row copies or 512-row re-seeks.
     if (!request.index) {
-        if (request.limit > 0) {
-            const size_t reserveCount = static_cast<size_t>(std::min<uint64_t>(request.limit, 1024));
-            page.entries.reserve(reserveCount);
-            if (request.wantItems) {
-                page.itemArena.reserve(std::min<size_t>(reserveCount * 320, 65536));
-            }
+        const size_t reserveCount =
+            request.limit > 0 ? static_cast<size_t>(std::min<uint64_t>(request.limit, 1024)) : size_t{256};
+        page.entries.reserve(reserveCount);
+        if (!compactUnmatched) {
+            page.orderArena.reserve(reserveCount * 32);
+        }
+        if (request.wantItems) {
+            const size_t perItem = (request.projectTopLevel && request.projectTopLevelCount > 0) ? 96 : 320;
+            page.itemArena.reserve(std::min<size_t>(reserveCount * perItem, 131072));
         }
         auto onRow = [&](std::string_view key, std::string_view value) -> bool {
             const auto view = decodeValue(value);
@@ -1677,9 +1837,9 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
                     entry.matched = true;
                     entry.bytes = static_cast<uint32_t>(view->payload.size());
                     if (request.wantItems) {
-                        page.appendItem(entry, view->payload);
+                        appendPageItem(page, entry, request, view->payload);
                     }
-                    page.entries.push_back(std::move(entry));
+                    page.entries.push_back(entry);
                 }
                 if (hitLimit) {
                     page.more = true;
@@ -1688,16 +1848,17 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
                 }
             } else {
                 ReadEntry entry;
-                entry.order.assign(key.substr(orderOffset));
+                const std::string_view order = key.substr(orderOffset);
+                page.appendOrder(entry, order);
                 entry.bytes = static_cast<uint32_t>(view->payload.size());
                 entry.matched = matched;
                 if (matched && request.wantItems) {
-                    page.appendItem(entry, view->payload);
+                    appendPageItem(page, entry, request, view->payload);
                 }
-                page.entries.push_back(std::move(entry));
+                page.entries.push_back(entry);
                 if (hitLimit) {
                     page.more = true;
-                    page.lastOrder = page.entries.back().order;
+                    page.lastOrder.assign(order);
                     return false;
                 }
             }
@@ -1742,10 +1903,18 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
             }
             return true;
         };
-        if (request.reverse) {
-            co_await lsm_.scanRangeReverse(start, end, collect);
-        } else {
-            co_await lsm_.scanRange(start, end, collect);
+        const bool synced = request.reverse ? lsm_.tryScanRangeReverseSync(start, end, collect)
+                                            : lsm_.tryScanRangeSync(start, end, collect);
+        if (!synced) {
+            chunkKeyArena.clear();
+            chunkSpans.clear();
+            chunkBytes = 0;
+            chunkFull = false;
+            if (request.reverse) {
+                co_await lsm_.scanRangeReverse(start, end, collect);
+            } else {
+                co_await lsm_.scanRange(start, end, collect);
+            }
         }
 
         if (chunkFull) {
@@ -1844,9 +2013,9 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
                     entry.matched = true;
                     entry.bytes = static_cast<uint32_t>(view->payload.size());
                     if (request.wantItems) {
-                        page.appendItem(entry, view->payload);
+                        appendPageItem(page, entry, request, view->payload);
                     }
-                    page.entries.push_back(std::move(entry));
+                    page.entries.push_back(entry);
                 }
                 if (hitLimit) {
                     page.more = true;
@@ -1857,16 +2026,17 @@ seastar::future<ReadPage> TableStore::readSlow(const ReadRequest& request, bool 
                 }
             } else {
                 ReadEntry entry;
-                entry.order.assign(rowKey.data() + orderOffset, rowKey.size() - orderOffset);
+                const std::string_view order(rowKey.data() + orderOffset, rowKey.size() - orderOffset);
+                page.appendOrder(entry, order);
                 entry.bytes = static_cast<uint32_t>(view->payload.size());
                 entry.matched = matched;
                 if (matched && request.wantItems) {
-                    page.appendItem(entry, view->payload);
+                    appendPageItem(page, entry, request, view->payload);
                 }
-                page.entries.push_back(std::move(entry));
+                page.entries.push_back(entry);
                 if (hitLimit) {
                     page.more = true;
-                    page.lastOrder = page.entries.back().order;
+                    page.lastOrder.assign(order);
                     page.scannedCount = evaluated;
                     stats_.itemsEvaluated += evaluated;
                     co_return page;

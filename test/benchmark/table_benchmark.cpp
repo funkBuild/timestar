@@ -46,6 +46,7 @@
 #include <seastar/core/loop.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/sleep.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/http/httpd.hh>
 #include <string>
 #include <vector>
@@ -270,6 +271,9 @@ struct Measure {
             bodies.clear();
             for (int i = 0; i < batch; ++i) {
                 bodies.push_back(make(done + i));
+                if (seastar::need_preempt()) {
+                    co_await seastar::coroutine::maybe_yield();
+                }
             }
             g_profiler.resume();
             const double cpu0 = threadCpuSeconds();
@@ -297,9 +301,18 @@ struct Measure {
                 const int batch = std::min(2048, concurrentN - done);
                 g_profiler.pause();
                 bodies.clear();
+                size_t batchBytes = 0;
                 for (int i = 0; i < batch; ++i) {
                     bodies.push_back(make(n + done + i));
+                    batchBytes += bodies.back().size();
+                    if (seastar::need_preempt()) {
+                        co_await seastar::coroutine::maybe_yield();
+                    }
+                    if (batchBytes >= 16 * 1024 * 1024 && bodies.size() >= static_cast<size_t>(opt.concurrency)) {
+                        break;
+                    }
                 }
+                const int generated = static_cast<int>(bodies.size());
                 g_profiler.resume();
                 size_t next = 0;
                 const double cpu0 = threadCpuSeconds();
@@ -313,7 +326,7 @@ struct Measure {
                 });
                 concurrentWall += secondsSince(t0);
                 concurrentCpu += threadCpuSeconds() - cpu0;
-                done += batch;
+                done += generated;
             }
         }
         const auto perOp = [](double total, int ops) { return ops ? total * 1e6 / static_cast<double>(ops) : 0.0; };

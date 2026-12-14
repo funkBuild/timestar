@@ -66,8 +66,16 @@ inline void jsonAttentionBitmapScalar(const char* data, size_t len, uint64_t* ou
     }
 }
 
+// Byte offset of the first occurrence of `needle` in `haystack`, or
+// std::string_view::npos if absent. Vectorised two-byte filter (Highway).
+size_t findSubstringPos(const char* haystack, size_t haystackLen, const char* needle, size_t needleLen);
+
 // True if `needle` appears anywhere in `haystack`. Vectorised two-byte filter
 // (Highway), held to std::string_view::find on arbitrary bytes.
 bool findSubstring(const char* haystack, size_t haystackLen, const char* needle, size_t needleLen);
+
+// True if every byte in [data, data+len) is in the standard Base64 alphabet
+// ([A-Za-z0-9+/]). Vectorised range check (Highway).
+bool isBase64Body(const char* data, size_t len);
 
 }  // namespace timestar::docstore::simd

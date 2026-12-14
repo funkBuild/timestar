@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
+#include <type_traits>
+#include <utility>
 
 namespace timestar::alp {
 
@@ -38,40 +41,98 @@ inline uint64_t load_packed_word(const void* input, size_t index) {
     return word;
 }
 
-// Pack values into words for a known power-of-2 bit-width.
-// Template parameter BW must be one of {1, 2, 4, 8, 16, 32}.
-// Values per word = 64 / BW.
-template <unsigned BW>
-inline void pack_pow2_u64(const uint64_t* values, size_t count, uint64_t base, void* out) {
-    auto* bytes = static_cast<uint8_t*>(out);
-    constexpr unsigned VPW = 64 / BW;  // values per word
+// Compile-time word-group packer for any bit-width BW in [1, 63].
+// V = 64 / gcd(64, BW) values pack into W = BW / gcd(64, BW) complete 64-bit
+// words with compile-time constant shifts, zero branches, zero overlapping
+// stores, and short independent chains per output word.
+template <unsigned BW, typename T, size_t... K>
+[[gnu::always_inline]] inline void pack_group_impl(const T* values, uint64_t base, uint8_t* dst,
+                                                   std::index_sequence<K...>) noexcept {
     constexpr uint64_t mask = (1ULL << BW) - 1;
-    const size_t n_words = ffor_packed_words(count, BW);
+    uint64_t acc = 0;
+    auto step = [&](auto idx_c) {
+        constexpr size_t k = idx_c.value;
+        constexpr unsigned bit_off = static_cast<unsigned>((k * BW) & 63u);
+        constexpr size_t word_idx = (k * BW) >> 6;
+        const uint64_t d = (static_cast<uint64_t>(values[k]) - base) & mask;
+        if constexpr (bit_off == 0) {
+            acc = d;
+        } else {
+            acc |= (d << bit_off);
+        }
+        if constexpr (bit_off + BW >= 64) {
+            std::memcpy(dst + word_idx * sizeof(uint64_t), &acc, sizeof(uint64_t));
+            if constexpr (bit_off + BW > 64) {
+                acc = d >> (64 - bit_off);
+            } else {
+                acc = 0;
+            }
+        }
+    };
+    (step(std::integral_constant<size_t, K>{}), ...);
+}
+
+template <unsigned BW, typename T>
+inline void pack_fixed_bw(const T* values, size_t count, uint64_t base, void* out) noexcept {
+    static_assert(BW >= 1 && BW <= 63);
+    constexpr unsigned g = std::gcd(64u, BW);
+    constexpr size_t V = 64u / g;
+    constexpr size_t W = BW / g;
+    constexpr uint64_t mask = (1ULL << BW) - 1;
+    auto* bytes = static_cast<uint8_t*>(out);
 
     size_t i = 0;
-    for (size_t w = 0; w < n_words && i < count; ++w) {
-        uint64_t word = 0;
-        for (unsigned j = 0; j < VPW && i < count; ++j, ++i) {
-            word |= ((values[i] - base) & mask) << (j * BW);
+    size_t w = 0;
+    for (; i + V <= count; i += V, w += W) {
+        pack_group_impl<BW>(values + i, base, bytes + w * sizeof(uint64_t), std::make_index_sequence<V>{});
+    }
+    if (i < count) {
+        uint64_t word_acc = 0;
+        unsigned word_bits = 0;
+        for (; i < count; ++i) {
+            const uint64_t d = (static_cast<uint64_t>(values[i]) - base) & mask;
+            word_acc |= d << word_bits;
+            if (word_bits + BW >= 64) {
+                std::memcpy(bytes + w++ * sizeof(uint64_t), &word_acc, sizeof(uint64_t));
+                const unsigned consumed = 64 - word_bits;
+                word_acc = (consumed < BW) ? (d >> consumed) : 0;
+                word_bits = word_bits + BW - 64;
+            } else {
+                word_bits += BW;
+            }
         }
-        std::memcpy(bytes + w * sizeof(word), &word, sizeof(word));
+        if (word_bits > 0) {
+            std::memcpy(bytes + w * sizeof(uint64_t), &word_acc, sizeof(uint64_t));
+        }
     }
 }
 
-template <unsigned BW>
-inline void pack_pow2_i64(const int64_t* values, size_t count, int64_t base, void* out) {
-    auto* bytes = static_cast<uint8_t*>(out);
-    constexpr unsigned VPW = 64 / BW;
-    constexpr uint64_t mask = (1ULL << BW) - 1;
-    const size_t n_words = ffor_packed_words(count, BW);
-
-    size_t i = 0;
-    for (size_t w = 0; w < n_words && i < count; ++w) {
-        uint64_t word = 0;
-        for (unsigned j = 0; j < VPW && i < count; ++j, ++i) {
-            word |= (static_cast<uint64_t>(values[i] - base) & mask) << (j * BW);
-        }
-        std::memcpy(bytes + w * sizeof(word), &word, sizeof(word));
+template <typename T>
+inline void pack_dispatch_1_63(const T* values, size_t count, uint64_t base, uint8_t bw, void* out) noexcept {
+    switch (bw) {
+#define TIMESTAR_PACK_CASE(N)               \
+    case N:                                 \
+        pack_fixed_bw<N>(values, count, base, out); \
+        return
+        TIMESTAR_PACK_CASE(1);  TIMESTAR_PACK_CASE(2);  TIMESTAR_PACK_CASE(3);  TIMESTAR_PACK_CASE(4);
+        TIMESTAR_PACK_CASE(5);  TIMESTAR_PACK_CASE(6);  TIMESTAR_PACK_CASE(7);  TIMESTAR_PACK_CASE(8);
+        TIMESTAR_PACK_CASE(9);  TIMESTAR_PACK_CASE(10); TIMESTAR_PACK_CASE(11); TIMESTAR_PACK_CASE(12);
+        TIMESTAR_PACK_CASE(13); TIMESTAR_PACK_CASE(14); TIMESTAR_PACK_CASE(15); TIMESTAR_PACK_CASE(16);
+        TIMESTAR_PACK_CASE(17); TIMESTAR_PACK_CASE(18); TIMESTAR_PACK_CASE(19); TIMESTAR_PACK_CASE(20);
+        TIMESTAR_PACK_CASE(21); TIMESTAR_PACK_CASE(22); TIMESTAR_PACK_CASE(23); TIMESTAR_PACK_CASE(24);
+        TIMESTAR_PACK_CASE(25); TIMESTAR_PACK_CASE(26); TIMESTAR_PACK_CASE(27); TIMESTAR_PACK_CASE(28);
+        TIMESTAR_PACK_CASE(29); TIMESTAR_PACK_CASE(30); TIMESTAR_PACK_CASE(31); TIMESTAR_PACK_CASE(32);
+        TIMESTAR_PACK_CASE(33); TIMESTAR_PACK_CASE(34); TIMESTAR_PACK_CASE(35); TIMESTAR_PACK_CASE(36);
+        TIMESTAR_PACK_CASE(37); TIMESTAR_PACK_CASE(38); TIMESTAR_PACK_CASE(39); TIMESTAR_PACK_CASE(40);
+        TIMESTAR_PACK_CASE(41); TIMESTAR_PACK_CASE(42); TIMESTAR_PACK_CASE(43); TIMESTAR_PACK_CASE(44);
+        TIMESTAR_PACK_CASE(45); TIMESTAR_PACK_CASE(46); TIMESTAR_PACK_CASE(47); TIMESTAR_PACK_CASE(48);
+        TIMESTAR_PACK_CASE(49); TIMESTAR_PACK_CASE(50); TIMESTAR_PACK_CASE(51); TIMESTAR_PACK_CASE(52);
+        TIMESTAR_PACK_CASE(53); TIMESTAR_PACK_CASE(54); TIMESTAR_PACK_CASE(55); TIMESTAR_PACK_CASE(56);
+        TIMESTAR_PACK_CASE(57); TIMESTAR_PACK_CASE(58); TIMESTAR_PACK_CASE(59); TIMESTAR_PACK_CASE(60);
+        TIMESTAR_PACK_CASE(61); TIMESTAR_PACK_CASE(62); TIMESTAR_PACK_CASE(63);
+#undef TIMESTAR_PACK_CASE
+        default:
+            return;
     }
 }
 
@@ -112,105 +173,6 @@ inline void unpack_pow2_i64(const uint64_t* in, size_t count, int64_t base, int6
 // Each value is stored as (values[i] - base) using `bw` bits.
 // Caller must ensure (values[i] - base) fits in `bw` bits.
 // `out` must have space for ffor_packed_words(count, bw) words.
-inline void ffor_pack(const int64_t* values, size_t count, int64_t base, uint8_t bw, void* out) {
-    auto* const bytes = static_cast<uint8_t*>(out);
-    if (bw == 0 || count == 0)
-        return;
-
-    if (bw >= 64) {
-        for (size_t i = 0; i < count; ++i) {
-            const uint64_t word = static_cast<uint64_t>(values[i] - base);
-            std::memcpy(bytes + i * sizeof(word), &word, sizeof(word));
-        }
-        return;
-    }
-
-    // Specialized branchless loops for power-of-2 bit-widths.
-    // These write complete words, so no pre-zeroing needed.
-    switch (bw) {
-        case 1:
-            detail::pack_pow2_i64<1>(values, count, base, out);
-            return;
-        case 2:
-            detail::pack_pow2_i64<2>(values, count, base, out);
-            return;
-        case 4:
-            detail::pack_pow2_i64<4>(values, count, base, out);
-            return;
-        case 8:
-            detail::pack_pow2_i64<8>(values, count, base, out);
-            return;
-        case 16:
-            detail::pack_pow2_i64<16>(values, count, base, out);
-            return;
-        case 32:
-            detail::pack_pow2_i64<32>(values, count, base, out);
-            return;
-        default:
-            break;
-    }
-
-    // Generic fallback for non-power-of-2 bit-widths.
-    // Branchless byte-advancing streaming accumulator for bw <= 56:
-    // acc_bits stays in [0, 7], so acc_bits + bw <= 63 < 64 and every value fits
-    // in `acc` without shifting across a word boundary. Each step writes an
-    // unaligned 8-byte little-endian store and advances `dst` by (acc_bits >> 3)
-    // completed bytes; the last 1-2 words finish in the exact word accumulator
-    // so zero-padding and bounds are 100% bit-identical to the reference loop.
-    const uint64_t mask = (1ULL << bw) - 1;
-    const size_t n_words = ffor_packed_words(count, bw);
-    const size_t n_bytes = n_words * sizeof(uint64_t);
-    uint8_t* dst = bytes;
-    uint64_t acc = 0;
-    unsigned acc_bits = 0;
-    size_t i = 0;
-
-    if (bw <= 56 && n_bytes >= 8) {
-        uint8_t* const safe_end = bytes + n_bytes - 8;
-        for (; i < count && dst <= safe_end; ++i) {
-            const uint64_t delta = static_cast<uint64_t>(values[i] - base) & mask;
-            acc |= delta << acc_bits;
-            acc_bits += bw;
-            std::memcpy(dst, &acc, sizeof(acc));
-            const unsigned adv = acc_bits >> 3;
-            dst += adv;
-            acc >>= (adv << 3);
-            acc_bits &= 7;
-        }
-    }
-
-    const size_t byte_pos = static_cast<size_t>(dst - bytes);
-    size_t w = byte_pos >> 3;
-    const unsigned rem_bytes = static_cast<unsigned>(byte_pos & 7);
-    uint64_t word_acc = 0;
-    if (rem_bytes > 0) {
-        std::memcpy(&word_acc, bytes + w * sizeof(word_acc), rem_bytes);
-    }
-    word_acc |= acc << (rem_bytes * 8);
-    unsigned word_bits = rem_bytes * 8 + acc_bits;
-
-    for (; i < count; ++i) {
-        const uint64_t delta = static_cast<uint64_t>(values[i] - base) & mask;
-        word_acc |= delta << word_bits;
-        if (word_bits + bw >= 64) {
-            std::memcpy(bytes + w++ * sizeof(word_acc), &word_acc, sizeof(word_acc));
-            // bits of `delta` already emitted; word_bits > 0 here (bw < 64),
-            // so the shift amount is in [1, 63] — no UB.
-            const unsigned consumed = 64 - word_bits;
-            word_acc = (consumed < bw) ? (delta >> consumed) : 0;
-            word_bits = word_bits + bw - 64;
-        } else {
-            word_bits += bw;
-        }
-    }
-    if (word_bits > 0) {
-        std::memcpy(bytes + w * sizeof(word_acc), &word_acc, sizeof(word_acc));
-    }
-}
-
-// Unsigned variant for ALP_RD right-parts and timestamp WAL payloads.
-// Output may start at any byte offset. Fixed-size memcpy stores retain the
-// native word layout without imposing uint64_t alignment on byte buffers.
 inline void ffor_pack_u64(const uint64_t* values, size_t count, uint64_t base, uint8_t bw, void* out) {
     auto* bytes = static_cast<uint8_t*>(out);
     if (bw == 0 || count == 0)
@@ -224,79 +186,14 @@ inline void ffor_pack_u64(const uint64_t* values, size_t count, uint64_t base, u
         return;
     }
 
-    // Specialized branchless loops for power-of-2 bit-widths.
-    // These write complete words, so no pre-zeroing needed.
-    switch (bw) {
-        case 1:
-            detail::pack_pow2_u64<1>(values, count, base, out);
-            return;
-        case 2:
-            detail::pack_pow2_u64<2>(values, count, base, out);
-            return;
-        case 4:
-            detail::pack_pow2_u64<4>(values, count, base, out);
-            return;
-        case 8:
-            detail::pack_pow2_u64<8>(values, count, base, out);
-            return;
-        case 16:
-            detail::pack_pow2_u64<16>(values, count, base, out);
-            return;
-        case 32:
-            detail::pack_pow2_u64<32>(values, count, base, out);
-            return;
-        default:
-            break;
-    }
+    detail::pack_dispatch_1_63(values, count, base, bw, out);
+}
 
-    // Generic fallback for non-power-of-2 bit-widths (see ffor_pack).
-    const uint64_t mask = (1ULL << bw) - 1;
-    const size_t n_words = ffor_packed_words(count, bw);
-    const size_t n_bytes = n_words * sizeof(uint64_t);
-    uint8_t* dst = bytes;
-    uint64_t acc = 0;
-    unsigned acc_bits = 0;
-    size_t i = 0;
-
-    if (bw <= 56 && n_bytes >= 8) {
-        uint8_t* const safe_end = bytes + n_bytes - 8;
-        for (; i < count && dst <= safe_end; ++i) {
-            const uint64_t delta = (values[i] - base) & mask;
-            acc |= delta << acc_bits;
-            acc_bits += bw;
-            std::memcpy(dst, &acc, sizeof(acc));
-            const unsigned adv = acc_bits >> 3;
-            dst += adv;
-            acc >>= (adv << 3);
-            acc_bits &= 7;
-        }
-    }
-
-    const size_t byte_pos = static_cast<size_t>(dst - bytes);
-    size_t w = byte_pos >> 3;
-    const unsigned rem_bytes = static_cast<unsigned>(byte_pos & 7);
-    uint64_t word_acc = 0;
-    if (rem_bytes > 0) {
-        std::memcpy(&word_acc, bytes + w * sizeof(word_acc), rem_bytes);
-    }
-    word_acc |= acc << (rem_bytes * 8);
-    unsigned word_bits = rem_bytes * 8 + acc_bits;
-
-    for (; i < count; ++i) {
-        const uint64_t delta = (values[i] - base) & mask;
-        word_acc |= delta << word_bits;
-        if (word_bits + bw >= 64) {
-            std::memcpy(bytes + w++ * sizeof(word_acc), &word_acc, sizeof(word_acc));
-            const unsigned consumed = 64 - word_bits;  // in [1, 63]: bw < 64 forces word_bits > 0 here
-            word_acc = (consumed < bw) ? (delta >> consumed) : 0;
-            word_bits = word_bits + bw - 64;
-        } else {
-            word_bits += bw;
-        }
-    }
-    if (word_bits > 0) {
-        std::memcpy(bytes + w * sizeof(word_acc), &word_acc, sizeof(word_acc));
-    }
+inline void ffor_pack(const int64_t* values, size_t count, int64_t base, uint8_t bw, void* out) {
+    // [basic.lval]/11.3 permits reading int64_t elements via the corresponding
+    // unsigned type uint64_t, and two's-complement unsigned subtraction is
+    // bit-identical to (values[i] - base) without signed-overflow UB.
+    ffor_pack_u64(reinterpret_cast<const uint64_t*>(values), count, static_cast<uint64_t>(base), bw, out);
 }
 
 // Pack small unsigned values (dictionary indices, bw <= 8) straight from a
@@ -315,51 +212,30 @@ inline void ffor_pack_u8(const uint8_t* values, size_t count, uint8_t bw, void* 
         return;
     }
 
-    const uint64_t mask = (1ULL << bw) - 1;
-    const size_t n_bytes = n_words * sizeof(uint64_t);
-    uint8_t* dst = bytes;
-    uint64_t acc = 0;
-    unsigned acc_bits = 0;
-    size_t i = 0;
-
-    if (bw <= 56 && n_bytes >= 8) {
-        uint8_t* const safe_end = bytes + n_bytes - 8;
-        for (; i < count && dst <= safe_end; ++i) {
-            const uint64_t delta = static_cast<uint64_t>(values[i]) & mask;
-            acc |= delta << acc_bits;
-            acc_bits += bw;
-            std::memcpy(dst, &acc, sizeof(acc));
-            const unsigned adv = acc_bits >> 3;
-            dst += adv;
-            acc >>= (adv << 3);
-            acc_bits &= 7;
-        }
-    }
-
-    const size_t byte_pos = static_cast<size_t>(dst - bytes);
-    size_t w = byte_pos >> 3;
-    const unsigned rem_bytes = static_cast<unsigned>(byte_pos & 7);
-    uint64_t word_acc = 0;
-    if (rem_bytes > 0) {
-        std::memcpy(&word_acc, bytes + w * sizeof(word_acc), rem_bytes);
-    }
-    word_acc |= acc << (rem_bytes * 8);
-    unsigned word_bits = rem_bytes * 8 + acc_bits;
-
-    for (; i < count; ++i) {
-        const uint64_t delta = static_cast<uint64_t>(values[i]) & mask;
-        word_acc |= delta << word_bits;
-        if (word_bits + bw >= 64) {
-            std::memcpy(bytes + w++ * sizeof(word_acc), &word_acc, sizeof(word_acc));
-            const unsigned consumed = 64 - word_bits;  // in [1, 63]: bw <= 8 forces word_bits > 0 here
-            word_acc = (consumed < bw) ? (delta >> consumed) : 0;
-            word_bits = word_bits + bw - 64;
-        } else {
-            word_bits += bw;
-        }
-    }
-    if (word_bits > 0) {
-        std::memcpy(bytes + w * sizeof(word_acc), &word_acc, sizeof(word_acc));
+    switch (bw) {
+        case 1:
+            detail::pack_fixed_bw<1>(values, count, 0, out);
+            return;
+        case 2:
+            detail::pack_fixed_bw<2>(values, count, 0, out);
+            return;
+        case 3:
+            detail::pack_fixed_bw<3>(values, count, 0, out);
+            return;
+        case 4:
+            detail::pack_fixed_bw<4>(values, count, 0, out);
+            return;
+        case 5:
+            detail::pack_fixed_bw<5>(values, count, 0, out);
+            return;
+        case 6:
+            detail::pack_fixed_bw<6>(values, count, 0, out);
+            return;
+        case 7:
+            detail::pack_fixed_bw<7>(values, count, 0, out);
+            return;
+        default:
+            return;
     }
 }
 

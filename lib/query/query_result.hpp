@@ -130,9 +130,23 @@ public:
         return results;
     }
 
-    // Single-source fast path: concatenate blocks from one TSMResult directly.
+    // Single-source fast path: move single block directly, or concatenate blocks.
     static QueryResult fromTsmResults(TSMResult<T>& singleResult) {
         QueryResult<T> results;
+        if (singleResult.blocks.size() == 1) {
+            auto& block = singleResult.blocks[0];
+            results.timestamps = std::move(block->timestamps);
+            if constexpr (std::is_same_v<T, bool>) {
+                results.values.reserve(block->values.size());
+                for (size_t i = 0; i < block->values.size(); ++i) {
+                    results.values.push_back(block->values[i]);
+                }
+            } else {
+                results.values = std::move(block->values);
+            }
+            results.dedupAdjacentKeepLast();
+            return results;
+        }
         size_t totalPoints = 0;
         for (const auto& block : singleResult.blocks) {
             totalPoints += block->size();
