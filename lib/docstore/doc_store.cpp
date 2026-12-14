@@ -145,6 +145,17 @@ seastar::future<> DocStore::compact() {
     return lsm_.compactAll();
 }
 
+seastar::future<std::vector<backup::CapturedFile>> DocStore::snapshotShard(const std::string& snapshotRootDir,
+                                                                           bool flush) {
+    if (!open_) {
+        co_return std::vector<backup::CapturedFile>{};
+    }
+    const unsigned shard = seastar::this_shard_id();
+    const std::string relPrefix = "shard_" + std::to_string(shard) + "/docstore";
+    const std::string destDir = snapshotRootDir + "/" + relPrefix;
+    co_return co_await lsm_.snapshotTo(destDir, relPrefix, "docstore", static_cast<int>(shard), flush);
+}
+
 seastar::future<> DocStore::syncIfConfigured() {
     if (syncAlways_) {
         return lsm_.syncDurable();

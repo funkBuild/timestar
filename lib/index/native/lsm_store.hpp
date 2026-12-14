@@ -6,6 +6,7 @@
 #include "manifest.hpp"
 #include "memtable.hpp"
 #include "merge_iterator.hpp"
+#include "snapshot_io.hpp"
 #include "sstable.hpp"
 #include "write_batch.hpp"
 
@@ -600,6 +601,14 @@ public:
     // Every live file, for tests.
     const std::vector<SSTableMetadata>& files() const { return manifest_->files(); }
 
+    // Create an online, point-in-time consistent snapshot in destDir.
+    // Hardlinks immutable SSTables, writes a clean v2 MANIFEST, and copies any
+    // active WAL records while holding flushMutex_ -> compactionMutex_ briefly.
+    seastar::future<std::vector<backup::CapturedFile>> snapshotTo(const std::string& destDir,
+                                                                  const std::string& relPrefix,
+                                                                  const std::string& component, int shardId,
+                                                                  bool flush = true);
+
 private:
     friend struct NativeIndexTestAccess;
     friend struct LsmStoreTestAccess;
@@ -712,6 +721,15 @@ private:
     BlockCache blockCache_;
     // Limits concurrent cache-miss block reads (DMA I/O) for THIS store.
     seastar::semaphore blockReadSemaphore_{16};
+
+    // Online snapshot file-pinning: while snapshotPinCount_ > 0, obsolete
+    // SSTables and rotated WALs are queued in deferredFileDeletes_ instead of
+    // unlinked immediately, allowing snapshotTo() to hardlink SSTables and copy
+    // immutable WALs completely outside flushMutex_ and compactionMutex_.
+    uint32_t snapshotPinCount_ = 0;
+    std::vector<std::string> deferredFileDeletes_;
+    seastar::future<> retireObsoleteFile(std::string path);
+    seastar::future<> releaseSnapshotPin();
 
     uint64_t flushCount_ = 0;
 };

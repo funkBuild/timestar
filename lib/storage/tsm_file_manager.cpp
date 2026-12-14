@@ -280,6 +280,7 @@ seastar::future<> TSMFileManager::removeTSMFiles(const std::vector<seastar::shar
     }
     // Registry replacement is synchronous across ALL inputs, before the first
     // unlink can suspend and let a query observe output plus surviving inputs.
+    auto linkGuard = co_await seastar::get_units(snapshotLinkLock_, 1);
     for (const auto& file : files) {
         // Delete the tombstone file first (if any), then the TSM file itself
         co_await file->deleteTombstoneFile();

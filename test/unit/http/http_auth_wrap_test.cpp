@@ -143,7 +143,7 @@ TEST_F(HttpAuthWrapTest, AllHandlersUseWrapWithAuthOrAuthHandlerWrapper) {
     std::vector<std::string> handlers = {"http_write_handler.cpp",   "http_query_handler.cpp",
                                           "http_delete_handler.cpp",  "http_metadata_handler.cpp",
                                           "http_retention_handler.cpp", "http_stream_handler.cpp",
-                                          "http_derived_query_handler.cpp"};
+                                          "http_derived_query_handler.cpp", "http_backup_handler.cpp"};
 
     for (const auto& file : handlers) {
 #ifdef HTTP_LIB_DIR

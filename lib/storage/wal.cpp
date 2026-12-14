@@ -190,6 +190,12 @@ seastar::future<> WAL::finalFlush() {
     }
 }
 
+seastar::future<> WAL::syncDurable() {
+    if (_closed || !out)
+        co_return;
+    co_await ensureDurable(_appendSeq);
+}
+
 seastar::future<> WAL::close() {
     // Prevent double-close
     if (_closed || !walFile) {

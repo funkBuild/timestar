@@ -269,7 +269,9 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
         co_await manifest_.removeFiles(toRemove);
         for (const auto& f : job.inputFiles) {
             auto path = sstFilename(f.fileNumber);
-            if (co_await seastar::file_exists(path)) {
+            if (config_.retireFile) {
+                co_await config_.retireFile(std::move(path));
+            } else if (co_await seastar::file_exists(path)) {
                 co_await seastar::remove_file(path);
             }
         }
@@ -411,7 +413,9 @@ seastar::future<> CompactionEngine::doCompaction(CompactionJob job) {
 
         for (const auto& f : job.inputFiles) {
             auto path = sstFilename(f.fileNumber);
-            if (co_await seastar::file_exists(path)) {
+            if (config_.retireFile) {
+                co_await config_.retireFile(std::move(path));
+            } else if (co_await seastar::file_exists(path)) {
                 co_await seastar::remove_file(path);
             }
         }

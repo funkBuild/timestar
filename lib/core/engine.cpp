@@ -2187,3 +2187,100 @@ seastar::future<> Engine::sweepDownsampleRewrites() {
         }
     }
 }
+
+seastar::future<std::vector<timestar::backup::CapturedFile>> Engine::snapshotShard(const std::string& snapshotRootDir,
+                                                                                   bool flush) {
+    std::vector<timestar::backup::CapturedFile> captured;
+    const std::string shardRel = "shard_" + std::to_string(shardId);
+    const std::string shardDst = snapshotRootDir + "/" + shardRel;
+
+    co_await seastar::recursive_touch_directory(shardDst + "/tsm");
+
+    // 1. Pin memory stores FIRST (before snapshotting TSMs) to uphold the
+    //    WAL->TSM visibility invariant: any store that finishes converting
+    //    concurrently will already have registered its TSM before unlinking its WAL.
+    auto pinnedStores = walFileManager.pinMemoryStores();
+    for (auto& store : pinnedStores) {
+        auto* wal = store->getWAL();
+        if (!wal) {
+            continue;
+        }
+        try {
+            co_await wal->syncDurable();
+        } catch (const std::exception& e) {
+            timestar::backup_log.warn("Shard {} WAL seq {} sync during snapshot: {}", shardId, store->sequenceNumber,
+                                      e.what());
+        }
+        std::string srcWal = WAL::sequenceNumberToFilename(store->sequenceNumber);
+        if (!co_await seastar::file_exists(srcWal)) {
+            // Store finished converting to TSM and unlinked its WAL; its data
+            // is already visible in tsmFileManager below.
+            continue;
+        }
+        try {
+            uint64_t walSz = co_await seastar::file_size(srcWal);
+            if (walSz == 0) {
+                continue;
+            }
+            std::string walBase = std::filesystem::path(srcWal).filename().string();
+            uint64_t copied = co_await timestar::backup::copyFileDma(srcWal, shardDst + "/" + walBase, walSz);
+            if (copied > 0) {
+                captured.push_back(timestar::backup::CapturedFile{
+                    .relPath = shardRel + "/" + walBase,
+                    .component = "tsdb",
+                    .shard = static_cast<int>(shardId),
+                    .size = copied,
+                    .immutable = false,
+                });
+            }
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                throw;
+            }
+        }
+    }
+
+    // 2. Hardlink all live TSM files (immutable) and copy any tombstone sidecars
+    //    under TSMFileManager's snapshotLinkLock_ so compaction cannot unlink
+    //    an input TSM while we link it.
+    {
+        auto linkGuard = co_await tsmFileManager.acquireSnapshotLinkGuard();
+        auto tsmFiles = tsmFileManager.getSequencedTsmFiles();
+        for (const auto& [rank, tsm] : tsmFiles) {
+            (void)rank;
+            const std::string& srcTsm = tsm->getFilePath();
+            std::string baseName = std::filesystem::path(srcTsm).filename().string();
+            uint64_t sz = co_await timestar::backup::hardlinkOrCopyFile(srcTsm, shardDst + "/tsm/" + baseName);
+            captured.push_back(timestar::backup::CapturedFile{
+                .relPath = shardRel + "/tsm/" + baseName,
+                .component = "tsdb",
+                .shard = static_cast<int>(shardId),
+                .size = sz,
+                .immutable = true,
+            });
+
+            std::string tombPath = tsm->tombstoneFilePath();
+            if (co_await seastar::file_exists(tombPath)) {
+                std::string tombBase = std::filesystem::path(tombPath).filename().string();
+                uint64_t tombSz = co_await timestar::backup::copyFileDma(tombPath, shardDst + "/tsm/" + tombBase);
+                if (tombSz > 0) {
+                    captured.push_back(timestar::backup::CapturedFile{
+                        .relPath = shardRel + "/tsm/" + tombBase,
+                        .component = "tsdb",
+                        .shard = static_cast<int>(shardId),
+                        .size = tombSz,
+                        .immutable = false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Snapshot this shard's NativeIndex LSM store.
+    auto idxFiles = co_await index.snapshotTo(shardDst + "/native_index", shardRel + "/native_index", flush);
+    for (auto& f : idxFiles) {
+        captured.push_back(std::move(f));
+    }
+
+    co_return captured;
+}

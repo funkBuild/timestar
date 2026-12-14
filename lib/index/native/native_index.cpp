@@ -3440,6 +3440,12 @@ seastar::future<> NativeIndex::applySchemaUpdate(SchemaUpdate update) {
     schemaCommitted = true;
 }
 
+seastar::future<std::vector<backup::CapturedFile>> NativeIndex::snapshotTo(const std::string& destDir,
+                                                                           const std::string& relPrefix, bool flush) {
+    co_await flushDayBitmapsNow();
+    co_return co_await store_.snapshotTo(destDir, relPrefix, "native_index", shardId_, flush);
+}
+
 // Explicit template instantiations
 template seastar::future<SeriesId128> NativeIndex::indexInsert<double>(const TimeStarInsert<double>& insert);
 template seastar::future<SeriesId128> NativeIndex::indexInsert<bool>(const TimeStarInsert<bool>& insert);

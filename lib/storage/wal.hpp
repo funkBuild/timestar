@@ -213,6 +213,7 @@ public:
     // Lifecycle
     seastar::future<> close();
     seastar::future<> finalFlush();    // ensure all data is written & durable
+    seastar::future<> syncDurable();   // flush buffered records & fdatasync for live snapshot
     seastar::future<uint64_t> size();  // physical file size
     size_t getCurrentSize() const { return currentSize; }
     seastar::future<> remove();  // remove this WAL file

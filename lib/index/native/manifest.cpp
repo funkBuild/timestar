@@ -124,6 +124,14 @@ std::string Manifest::serializeSnapshot() const {
     return record;
 }
 
+std::string Manifest::serializeSnapshotFileBytes() const {
+    std::string out;
+    encodeFixed32(out, MANIFEST_MAGIC);
+    encodeFixed32(out, MANIFEST_VERSION);
+    appendRecordFrame(out, serializeSnapshot());
+    return out;
+}
+
 std::string Manifest::serializeAddFile(const SSTableMetadata& info) const {
     std::string record;
     record.push_back(static_cast<char>(RecordType::AddFile));

@@ -1,3 +1,4 @@
+#include "backup/snapshot_manager.hpp"
 #include "config/timestar_config.hpp"
 #include "core/engine.hpp"
 #include "core/placement_table.hpp"
@@ -5,6 +6,7 @@
 #include "docstore/table_ops.hpp"
 #include "http/content_negotiation.hpp"
 #include "http/http_auth.hpp"
+#include "http/http_backup_handler.hpp"
 #include "http/http_delete_handler.hpp"
 #include "http/http_derived_query_handler.hpp"
 #include "http/http_docdb_handler.hpp"
@@ -69,6 +71,9 @@ static std::atomic<bool> g_docstoreStarted{false};
 // Per-shard document handler pointer, used to drain change-feed connections
 // during shutdown.
 static thread_local timestar::http::HttpDocDbHandler* g_docDbHandler = nullptr;
+
+// Online snapshot & S3 backup manager — owned and accessed strictly on shard 0.
+static std::unique_ptr<timestar::backup::SnapshotManager> g_snapshotManager;
 
 // Readiness flag — set true after all engines are initialized.
 // Used by /health for Kubernetes readiness probes.
@@ -193,6 +198,9 @@ void set_routes(routes& r) {
     auto* derivedQueryHandler = emplaceHandler(new timestar::http::HttpDerivedQueryHandler(&g_engine));
     derivedQueryHandler->registerRoutes(r, authToken());
 
+    auto* backupHandler = emplaceHandler(new timestar::http::HttpBackupHandler(&g_snapshotManager));
+    backupHandler->registerRoutes(r, authToken());
+
     if (g_docstoreStarted.load(std::memory_order_acquire)) {
         auto* kvHandler = emplaceHandler(new timestar::http::HttpKvHandler(&g_docstore));
         kvHandler->registerRoutes(r, authToken());
@@ -209,7 +217,7 @@ void set_routes(routes& r) {
               return "{\"message\":\"TimeStar HTTP "
                      "Server\",\"endpoints\":[\"/test\",\"/health\",\"/write\",\"/query\",\"/delete\",\"/"
                      "measurements\",\"/"
-                     "tags\",\"/fields\",\"/retention\",\"/subscribe\",\"/subscriptions\"]}";
+                     "tags\",\"/fields\",\"/retention\",\"/subscribe\",\"/subscriptions\",\"/admin/snapshots\"]}";
           }));
 }
 
@@ -274,7 +282,11 @@ int main(int argc, char** argv) {
     app.add_options()("port", bpo::value<uint16_t>()->default_value(timestarConfig.server.port), "HTTP server port")(
         "log-level", bpo::value<seastar::log_level>()->default_value(seastar::log_level::info),
         "Log level (error, warn, info, debug, trace)")("config", bpo::value<std::string>(), "Path to TOML config file")(
-        "dump-config", "Print default config to stdout and exit");
+        "dump-config", "Print default config to stdout and exit")(
+        "restore-from-s3", bpo::value<std::string>(),
+        "Restore snapshot ID (or 'latest') from S3 into server.data_dir and exit")(
+        "force", bpo::bool_switch()->default_value(false),
+        "Allow --restore-from-s3 to overwrite an existing non-empty data directory");
 
     // Inject Seastar settings from TOML [seastar] section.
     // CLI args are already stored first, so bpo::store won't overwrite them.
@@ -347,6 +359,26 @@ int main(int argc, char** argv) {
             } catch (const std::exception& e) {
                 timestar::http_log.error("{}", e.what());
                 return 1;
+            }
+
+            // One-shot CLI restore mode: download and verify snapshot from S3, then exit.
+            if (config.count("restore-from-s3")) {
+                const std::string snapId = config["restore-from-s3"].as<std::string>();
+                const bool force = config["force"].as<bool>();
+                try {
+                    timestar::backup_log.info("Restoring snapshot '{}' from S3 bucket '{}' into '{}'...", snapId,
+                                              timestar::config().backup.s3.bucket, dataRoot);
+                    auto res = timestar::backup::SnapshotManager::restoreFromS3(timestar::config().backup.s3, snapId,
+                                                                                dataRoot, force)
+                                   .get();
+                    timestar::backup_log.info(
+                        "Restore complete: snapshot='{}', shards={}, files={}, bytes={}, target='{}'", res.snapshot_id,
+                        res.shard_count, res.files_restored, res.bytes_restored, res.target_dir);
+                    return 0;
+                } catch (const std::exception& e) {
+                    timestar::backup_log.error("S3 restore failed: {}", e.what());
+                    return 1;
+                }
             }
 
             // Initialize virtual shard placement table (Phase 5)
@@ -481,6 +513,13 @@ int main(int argc, char** argv) {
                 g_docstoreStarted.store(true, std::memory_order_release);
             }
 
+            // Initialize online snapshot & S3 backup manager on shard 0.
+            auto backupGrp = seastar::create_scheduling_group("ts_backup", 100.0f).get();
+            g_snapshotManager = std::make_unique<timestar::backup::SnapshotManager>(
+                &g_engine, g_docstoreStarted.load(std::memory_order_acquire) ? &g_docstore : nullptr);
+            g_snapshotManager->setSchedulingGroup(backupGrp);
+            g_snapshotManager->startScheduledBackups();
+
             g_ready.store(true, std::memory_order_release);
 
             // STEP 2: Create stop signal handler
@@ -576,6 +615,7 @@ int main(int argc, char** argv) {
             timestar::http_log.info("  POST /query    - Query time series data");
             timestar::http_log.info("  POST /delete   - Delete time series data");
             timestar::http_log.info("  POST /subscribe - Subscribe to streaming data (SSE)");
+            timestar::http_log.info("  *    /admin/snapshots - Online snapshots & S3 backups");
             if (g_docstoreStarted.load(std::memory_order_acquire)) {
                 timestar::http_log.info("  *    /kv/...    - Keyed tables (document store)");
                 timestar::http_log.info("  *    /docdb/... - Document collections (document store)");
@@ -606,6 +646,10 @@ int main(int argc, char** argv) {
                         [](timestar::docstore::DocStore& store) { store.closeSubscribers(); });
                 }
                 co_await server->stop();
+                if (g_snapshotManager) {
+                    co_await g_snapshotManager->stop();
+                    g_snapshotManager.reset();
+                }
                 co_await seastar::smp::invoke_on_all([] {
                     if (g_streamHandler)
                         return g_streamHandler->stop();

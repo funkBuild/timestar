@@ -607,6 +607,7 @@ public:
     // Get tombstone manager (for compaction)
     timestar::TSMTombstone* getTombstones() { return tombstones.get(); }
     bool hasTombstones() const { return tombstones && tombstones->getEntryCount() > 0; }
+    std::string tombstoneFilePath() const { return getTombstonePath(); }
 
     // Pushdown aggregation: decode blocks and fold directly into BlockAggregator
     // instead of materialising TSMResult. Returns the number of points aggregated.

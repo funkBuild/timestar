@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -115,6 +116,7 @@ seastar::future<> LsmStore::open(LsmOptions options) {
     co_await refreshSSTables();
 
     options_.compaction.blockReadSemaphore = &blockReadSemaphore_;
+    options_.compaction.retireFile = [this](std::string path) { return retireObsoleteFile(std::move(path)); };
     compaction_ = std::make_unique<CompactionEngine>(options_.directory, *manifest_, options_.compaction);
 
     // Durability: replayed WAL records exist only in the volatile memtable at
@@ -1049,10 +1051,46 @@ seastar::future<> LsmStore::beginMemtableFlush() {
 seastar::future<> LsmStore::finishImmutableFlush() {
     assert(immutableMemtable_ && immutableWalPath_);
     co_await doFlushImmutableMemTable();
-    co_await IndexWAL::deleteFile(*immutableWalPath_);
+    co_await retireObsoleteFile(*immutableWalPath_);
     immutableWalPath_.reset();
     immutableMemtable_.reset();
     scheduleCompaction();
+}
+
+seastar::future<> LsmStore::retireObsoleteFile(std::string path) {
+    if (snapshotPinCount_ > 0) {
+        deferredFileDeletes_.push_back(std::move(path));
+        co_return;
+    }
+    if (co_await seastar::file_exists(path)) {
+        try {
+            co_await seastar::remove_file(path);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ENOENT) {
+                throw;
+            }
+        }
+    }
+}
+
+seastar::future<> LsmStore::releaseSnapshotPin() {
+    if (snapshotPinCount_ == 0) {
+        co_return;
+    }
+    if (--snapshotPinCount_ > 0) {
+        co_return;
+    }
+    auto pending = std::move(deferredFileDeletes_);
+    deferredFileDeletes_.clear();
+    for (const auto& path : pending) {
+        if (co_await seastar::file_exists(path)) {
+            try {
+                co_await seastar::remove_file(path);
+            } catch (const std::exception& e) {
+                lsm_log.warn("[{}] Deferred delete of '{}' failed: {}", options_.name, path, e.what());
+            }
+        }
+    }
 }
 
 void LsmStore::scheduleCompaction() {
@@ -1251,6 +1289,174 @@ seastar::future<> LsmStore::compactAll() {
     const auto units = co_await seastar::get_units(compactionMutex_, 1);
     co_await compaction_->compactAll();
     co_await refreshSSTables();
+}
+
+seastar::future<std::vector<backup::CapturedFile>> LsmStore::snapshotTo(const std::string& destDir,
+                                                                        const std::string& relPrefix,
+                                                                        const std::string& component, int shardId,
+                                                                        bool flush) {
+    std::vector<backup::CapturedFile> captured;
+    if (!isOpen() || !manifest_) {
+        co_return captured;
+    }
+
+    co_await seastar::recursive_touch_directory(destDir);
+    co_await seastar::recursive_touch_directory(destDir + "/wal");
+
+    // Non-blocking flush: rotate memtable briefly under flushMutex_ (<1ms),
+    // then wait for SSTable creation OUTSIDE flushMutex_ so concurrent writers
+    // and compactions are never paused.
+    if (flush) {
+        if (flushFuture_ && !flushFuture_->available()) {
+            try {
+                co_await flushFuture_->get_future();
+            } catch (...) {}
+        }
+        if (wal_) {
+            co_await wal_->sync();
+        }
+        std::optional<seastar::future<>> bgFlush;
+        {
+            auto flushUnits = co_await seastar::get_units(flushMutex_, 1);
+            co_await recoverWriteStateLocked();
+            co_await waitForFlush();
+            if (preFlushHook_) {
+                co_await preFlushHook_();
+            }
+            if (!memtable_->empty()) {
+                co_await beginMemtableFlush();
+                flushFuture_.emplace(finishImmutableFlush());
+                bgFlush.emplace(flushFuture_->get_future());
+            }
+        }
+        if (bgFlush) {
+            co_await std::move(*bgFlush);
+        }
+    }
+
+    // Pre-sync the active WAL outside flushMutex_ so the critical section below
+    // does almost zero I/O.
+    if (wal_) {
+        co_await wal_->sync();
+    }
+
+    // Minimal critical section under flushMutex_ ONLY (never acquires compactionMutex_):
+    //   1. Pin all live SSTables and any rotated immutable WAL against unlinking
+    //      via snapshotPinCount_.
+    //   2. Snapshot in-memory MANIFEST bytes + live SSTable list.
+    //   3. Copy any active WAL bytes (typically 0 bytes or a few KiB after the
+    //      non-blocking rotation above) so IndexWAL's partial DMA tail block
+    //      cannot be rewritten mid-copy.
+    // All SSTable hardlinking, MANIFEST fsync/dir-sync, and immutable WAL copying
+    // run AFTER flushMutex_ is released!
+    std::string manifestBytes;
+    std::vector<SSTableMetadata> liveFiles;
+    std::optional<std::string> immWalPath;
+    bool pinned = false;
+    std::exception_ptr err;
+
+    try {
+        {
+            auto flushUnits = co_await seastar::get_units(flushMutex_, 1);
+            co_await recoverWriteStateLocked();
+            if (preFlushHook_ && !flush) {
+                co_await preFlushHook_();
+            }
+            if (wal_) {
+                co_await wal_->sync();
+            }
+
+            // Under heavy concurrent writes, the active WAL can accumulate several MiB
+            // while the first SSTable flush ran above. If flush is enabled and no
+            // immutable memtable is active, do a <1ms WAL rotation so the large WAL
+            // becomes an immutable file copied completely OUTSIDE flushMutex_.
+            if (flush && wal_ && !immutableMemtable_ && !flushFuture_ && !memtable_->empty()) {
+                const std::string curWal = wal_->currentPath();
+                if (!curWal.empty() && co_await seastar::file_exists(curWal) &&
+                    co_await seastar::file_size(curWal) > 64ULL * 1024) {
+                    co_await beginMemtableFlush();
+                    flushFuture_.emplace(finishImmutableFlush());
+                }
+            }
+
+            ++snapshotPinCount_;
+            pinned = true;
+
+            manifestBytes = manifest_->serializeSnapshotFileBytes();
+            liveFiles = manifest_->files();
+            immWalPath = immutableWalPath_;
+            const std::string activeWalPath = wal_ ? wal_->currentPath() : std::string{};
+
+            if (!activeWalPath.empty() && co_await seastar::file_exists(activeWalPath)) {
+                uint64_t walSz = co_await seastar::file_size(activeWalPath);
+                if (walSz > 0) {
+                    std::string walBase = std::filesystem::path(activeWalPath).filename().string();
+                    uint64_t copied = co_await backup::copyFileDma(activeWalPath, destDir + "/wal/" + walBase, walSz);
+                    if (copied > 0) {
+                        captured.push_back(backup::CapturedFile{
+                            .relPath = relPrefix + "/wal/" + walBase,
+                            .component = component,
+                            .shard = shardId,
+                            .size = copied,
+                            .immutable = false,
+                        });
+                    }
+                }
+            }
+        }
+        // --- flushMutex_ is RELEASED here: writers and compactions run at 100% speed! ---
+
+        for (const auto& meta : liveFiles) {
+            std::string srcSst = sstFilename(meta.fileNumber);
+            std::string baseName = std::filesystem::path(srcSst).filename().string();
+            std::string dstSst = destDir + "/" + baseName;
+            uint64_t sz = co_await backup::hardlinkOrCopyFile(srcSst, dstSst);
+            captured.push_back(backup::CapturedFile{
+                .relPath = relPrefix + "/" + baseName,
+                .component = component,
+                .shard = shardId,
+                .size = sz,
+                .immutable = true,
+            });
+        }
+
+        co_await backup::writeFileAtomicDma(destDir + "/MANIFEST", manifestBytes);
+        captured.push_back(backup::CapturedFile{
+            .relPath = relPrefix + "/MANIFEST",
+            .component = component,
+            .shard = shardId,
+            .size = manifestBytes.size(),
+            .immutable = false,
+        });
+
+        if (immWalPath && co_await seastar::file_exists(*immWalPath)) {
+            uint64_t immSz = co_await seastar::file_size(*immWalPath);
+            if (immSz > 0) {
+                std::string immBase = std::filesystem::path(*immWalPath).filename().string();
+                uint64_t copied = co_await backup::copyFileDma(*immWalPath, destDir + "/wal/" + immBase, immSz);
+                if (copied > 0) {
+                    captured.push_back(backup::CapturedFile{
+                        .relPath = relPrefix + "/wal/" + immBase,
+                        .component = component,
+                        .shard = shardId,
+                        .size = copied,
+                        .immutable = false,
+                    });
+                }
+            }
+        }
+    } catch (...) {
+        err = std::current_exception();
+    }
+
+    if (pinned) {
+        co_await releaseSnapshotPin();
+    }
+    if (err) {
+        std::rethrow_exception(err);
+    }
+
+    co_return captured;
 }
 
 }  // namespace timestar::index
