@@ -524,9 +524,8 @@ seastar::future<SeriesCompactionData<T>> TSMCompactor::processSeriesForCompactio
     // ttlCutoff (whole expired blocks with maxTime < ttlCutoff were already
     // dropped above, so blocks with minTime >= ttlCutoff contain zero expired points).
     bool hasPerPointRetention =
-        (ttlCutoff > 0) &&
-        std::any_of(blockMeta.begin(), blockMeta.end(),
-                    [ttlCutoff](const BlockMetadata<T>& meta) { return meta.minTime < ttlCutoff; });
+        (ttlCutoff > 0) && std::any_of(blockMeta.begin(), blockMeta.end(),
+                                       [ttlCutoff](const BlockMetadata<T>& meta) { return meta.minTime < ttlCutoff; });
 
     // String dictionaries (STR2 blocks store per-file dictionary IDs): the
     // zero-copy carry is only sound when the output file's index entry can

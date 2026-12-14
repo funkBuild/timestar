@@ -111,7 +111,8 @@ TextEntry indexEntryFromText(const TableSchema& schema, const IndexDef& index, s
     out.clear();
     appendIndexPrefix(out, schema.id, index.id);
     std::vector<std::string> hashScratch;
-    const auto& hashPath = !index.quotedHashPath.empty() ? index.quotedHashPath : (hashScratch = quotedPath(index.hash.name));
+    const auto& hashPath =
+        !index.quotedHashPath.empty() ? index.quotedHashPath : (hashScratch = quotedPath(index.hash.name));
     TextEntry part = keyAttrFromText(index.hash, hashPath, payload, out);
     if (part != TextEntry::Some) {
         return part;
@@ -607,7 +608,8 @@ bool TableStore::updateOnText(const WriteRequest& request, const TableSchema& sc
             // None of the update's actions touched this index's key attributes,
             // so before and after entries are guaranteed identical; only verify
             // the existing attribute types remain valid for validateIndexKeys.
-            if (!acceptable(index.hash, hashPath, old) || (index.hasRange && !acceptable(index.range, rangePath, old))) {
+            if (!acceptable(index.hash, hashPath, old) ||
+                (index.hasRange && !acceptable(index.range, rangePath, old))) {
                 return false;
             }
             continue;
@@ -1135,8 +1137,8 @@ std::optional<seastar::future<std::vector<WriteOutcome>>> TableStore::tryBatchWr
                 continue;
             }
             const size_t mark = batch.count();
-            outcomes[i] =
-                prepareFromRaw(*requests[i], *resolved[i].live->schema, resolved[i].rawFound, resolved[i].rawVal, batch);
+            outcomes[i] = prepareFromRaw(*requests[i], *resolved[i].live->schema, resolved[i].rawFound,
+                                         resolved[i].rawVal, batch);
             if (outcomes[i].status != WriteStatus::Ok) {
                 batch.truncate(mark);
             }
@@ -1184,7 +1186,8 @@ seastar::future<std::vector<WriteOutcome>> TableStore::batchWrite(const std::vec
     return batchWriteSlow(requests);
 }
 
-seastar::future<std::vector<WriteOutcome>> TableStore::batchWriteSlow(const std::vector<const WriteRequest*>& requests) {
+seastar::future<std::vector<WriteOutcome>> TableStore::batchWriteSlow(
+    const std::vector<const WriteRequest*>& requests) {
     const auto hold = gate_.hold();
     std::vector<WriteOutcome> outcomes(requests.size());
     if (requests.empty()) {
@@ -1323,8 +1326,8 @@ std::optional<seastar::future<std::pair<bool, std::vector<WriteOutcome>>>> Table
                 continue;
             }
             const size_t mark = batch.count();
-            WriteOutcome out = prepareFromRaw(*actions[i], *resolved[i].live->schema, resolved[i].rawFound,
-                                              resolved[i].rawVal, batch);
+            WriteOutcome out =
+                prepareFromRaw(*actions[i], *resolved[i].live->schema, resolved[i].rawFound, resolved[i].rawVal, batch);
             if (out.status != WriteStatus::Ok) {
                 allOk = false;
                 batch.truncate(mark);

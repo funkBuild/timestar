@@ -310,8 +310,7 @@ private:
     seastar::future<DocWriteResult> updateDocumentsSlow(std::string_view ns, std::string_view collection,
                                                         const Matcher& matcher, const Updater& updater);
     QueryPage finishPinnedQuery(const Matcher& matcher, std::optional<std::string> stored);
-    seastar::future<QueryPage> queryPinnedSlow(const Matcher& matcher,
-                                               seastar::future<std::optional<std::string>> fut);
+    seastar::future<QueryPage> queryPinnedSlow(const Matcher& matcher, seastar::future<std::optional<std::string>> fut);
     seastar::future<QueryPage> queryDocumentsSlow(std::string_view ns, std::string_view collection,
                                                   const Matcher& matcher, const QueryOptions& options);
 

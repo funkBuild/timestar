@@ -886,7 +886,7 @@ static seastar::future<> nWayMergeRawPoints(std::vector<PartialAggregationResult
             const double v = p.sortedValues[pos];
             return RawAccumulator{v, std::isnan(v) ? size_t{0} : size_t{1}};
         },
-        [foldDuplicate, method] [[gnu::always_inline]] (RawAccumulator& item, const PartialAggregationResult& p,
+        [foldDuplicate, method] [[gnu::always_inline]] (RawAccumulator & item, const PartialAggregationResult& p,
                                                         size_t pos) {
             const double v = p.sortedValues[pos];
             if (std::isnan(v)) [[unlikely]]
@@ -974,9 +974,8 @@ struct LazyStateItem {
 // advances, so neither raw nor merged inputs expand into a full state vector.
 // Keep the smaller state yield chunk for the more expensive folds.
 template <class Output>
-static seastar::future<> nWayMergeStates(std::vector<PartialAggregationResult*>& partials,
-                                         std::vector<uint64_t>* outTs, std::vector<Output>& outPoints,
-                                         AggregationMethod method) {
+static seastar::future<> nWayMergeStates(std::vector<PartialAggregationResult*>& partials, std::vector<uint64_t>* outTs,
+                                         std::vector<Output>& outPoints, AggregationMethod method) {
     const bool needsRaw = (method == AggregationMethod::MEDIAN || method == AggregationMethod::EXACT_MEDIAN);
     return nWayHeapMerge<LazyStateItem>(
         partials, outTs, outPoints,

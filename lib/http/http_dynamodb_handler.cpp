@@ -3556,7 +3556,8 @@ seastar::future<Response> runFastBatchGet(seastar::sharded<DocStore>& stores, Sc
         const unsigned nShards = timestar::shardCount();
 
         auto encodeShard = [schemaPtr = schema.get(), projPtr = projViews.data(), projCount](
-                               DocStore& store, const std::vector<const ItemKey*>& shardKeys) -> seastar::future<std::string> {
+                               DocStore& store,
+                               const std::vector<const ItemKey*>& shardKeys) -> seastar::future<std::string> {
             auto& tables = store.tables();
             std::string frag;
             frag.reserve(shardKeys.size() * (projCount == 0 ? 512 : 96));
@@ -3621,9 +3622,8 @@ seastar::future<Response> runFastBatchGet(seastar::sharded<DocStore>& stores, Sc
 
         if (groups.size() == 1) {
             groups[0].fragment = co_await stores.invoke_on(
-                groups[0].shard, [&encodeShard, &items = groups[0].items](DocStore& store) {
-                    return encodeShard(store, items);
-                });
+                groups[0].shard,
+                [&encodeShard, &items = groups[0].items](DocStore& store) { return encodeShard(store, items); });
         } else {
             co_await seastar::parallel_for_each(groups, [&stores, &encodeShard](ShardGroup& g) {
                 return stores
@@ -3684,9 +3684,8 @@ seastar::future<Response> finishFastProjectedGetRemote(seastar::sharded<DocStore
                                                        SchemaPtr schema, ItemKey key,
                                                        std::vector<std::string> projOwned) {
     try {
-        const auto stored = co_await stores.invoke_on(target, [&schema = *schema, &key](DocStore& store) {
-            return store.tables().get(schema, key);
-        });
+        const auto stored = co_await stores.invoke_on(
+            target, [&schema = *schema, &key](DocStore& store) { return store.tables().get(schema, key); });
         std::array<std::string_view, 8> views;
         for (size_t i = 0; i < projOwned.size(); ++i) {
             views[i] = projOwned[i];
@@ -3874,9 +3873,8 @@ seastar::future<Response> finishFastGetLocal(SchemaPtr schema, ItemKey key,
 seastar::future<Response> finishFastGetRemote(seastar::sharded<DocStore>& stores, unsigned target, SchemaPtr schema,
                                               ItemKey key) {
     try {
-        const auto stored = co_await stores.invoke_on(target, [&schema = *schema, &key](DocStore& store) {
-            return store.tables().get(schema, key);
-        });
+        const auto stored = co_await stores.invoke_on(
+            target, [&schema = *schema, &key](DocStore& store) { return store.tables().get(schema, key); });
         co_return formatFastGetResponse(stored);
     } catch (const seastar::gate_closed_exception&) {
         co_return formatShutdownError();
@@ -4022,8 +4020,7 @@ struct OwnedTransactItem {
     bool returnOldOnCondFail = false;
 };
 
-seastar::future<Response> finishFastTransactLocal(
-    seastar::future<std::pair<bool, std::vector<WriteOutcome>>> fut) {
+seastar::future<Response> finishFastTransactLocal(seastar::future<std::pair<bool, std::vector<WriteOutcome>>> fut) {
     try {
         const auto [committed, outcomes] = co_await std::move(fut);
         co_return transactResponse(committed, outcomes);
@@ -4115,10 +4112,9 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                             std::string_view payload;
                             bool found = false;
                             if (store_->local().tables().tryGetView(*schema, keyScratch.key, payload, found)) {
-                                auto resp =
-                                    projCount == 0
-                                        ? formatFastGetViewResponse(payload, found)
-                                        : formatFastProjectedGetViewResponse(payload, found, projNames.data(), projCount);
+                                auto resp = projCount == 0 ? formatFastGetViewResponse(payload, found)
+                                                           : formatFastProjectedGetViewResponse(
+                                                                 payload, found, projNames.data(), projCount);
                                 if (seastar::need_preempt()) [[unlikely]] {
                                     return seastar::maybe_yield().then(
                                         [r = std::move(resp)]() mutable { return std::move(r); });
@@ -4306,7 +4302,8 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                     try {
                         ReadPage page;
                         if (store_->local().tables().tryReadSync(plan.request, true, page)) {
-                            auto resp = formatFastSimpleQueryResponse(*schema, nullptr, page, projNames.data(), projCount);
+                            auto resp =
+                                formatFastSimpleQueryResponse(*schema, nullptr, page, projNames.data(), projCount);
                             if (seastar::need_preempt()) [[unlikely]] {
                                 return seastar::maybe_yield().then(
                                     [r = std::move(resp)]() mutable { return std::move(r); });
@@ -4389,7 +4386,8 @@ std::optional<seastar::future<HttpDynamoDbHandler::Response>> HttpDynamoDbHandle
                                                 }
                                                 return seastar::make_ready_future<Response>(std::move(resp));
                                             } catch (ApiFailure& failure) {
-                                                return seastar::make_ready_future<Response>(std::move(failure.response));
+                                                return seastar::make_ready_future<Response>(
+                                                    std::move(failure.response));
                                             } catch (const seastar::gate_closed_exception&) {
                                                 return seastar::make_ready_future<Response>(formatShutdownError());
                                             } catch (const std::exception& e) {

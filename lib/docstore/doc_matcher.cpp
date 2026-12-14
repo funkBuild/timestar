@@ -565,7 +565,8 @@ static bool numericKeyPrefilterPasses(const Matcher::Condition& c, std::string_v
                 break;
             }
         }
-        const auto parsed = raw::numberValue(raw::Value{RawKind::Number, std::string_view(data + valStart, valEnd - valStart)});
+        const auto parsed =
+            raw::numberValue(raw::Value{RawKind::Number, std::string_view(data + valStart, valEnd - valStart)});
         if (!parsed) {
             return true;  // Conservative: fall through to exact lookup/DOM.
         }

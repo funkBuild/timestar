@@ -347,10 +347,9 @@ size_t ALPDecoder::decode(CompressedSlice& encoded, size_t nToSkip, size_t lengt
             const size_t emit_count = emit_end - start;
 
             if (exception_count == 0) [[likely]] {
-                if (!timestar::alp::simd::alpRdReconstruct(scratch.rd_left_indices.data() + start,
-                                                           scratch.rd_right_parts.data() + start, emit_count,
-                                                           shifted_dict, dict_size, right_mask, output_ptr))
-                    [[unlikely]] {
+                if (!timestar::alp::simd::alpRdReconstruct(
+                        scratch.rd_left_indices.data() + start, scratch.rd_right_parts.data() + start, emit_count,
+                        shifted_dict, dict_size, right_mask, output_ptr)) [[unlikely]] {
                     throw std::runtime_error("ALP_RD decoder: dictionary index out of range");
                 }
                 output_ptr += emit_count;

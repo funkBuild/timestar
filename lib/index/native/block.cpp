@@ -373,7 +373,7 @@ bool BlockReader::findExact(std::string_view target, std::string_view& outValue)
             outValue = std::string_view(p + unshared, valLen);
             return true;
         }
-        if (m == remLen || (m < unshared && static_cast<unsigned char>(p[m]) > static_cast<unsigned char>(remData[m]))) {
+        if (m == remLen || (m<unshared&& static_cast<unsigned char>(p[m])> static_cast<unsigned char>(remData[m]))) {
             return false;
         }
         matched = shared + m;

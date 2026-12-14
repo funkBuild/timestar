@@ -236,8 +236,7 @@ size_t FindSubstringPos(const uint8_t* HWY_RESTRICT haystack, size_t hlen, const
     }
     // Short tail (< N starting positions).
     for (; i < limit; ++i) {
-        if (haystack[i + idx1] == c1 && haystack[i + idx2] == c2 &&
-            std::memcmp(haystack + i, needle, nlen) == 0) {
+        if (haystack[i + idx1] == c1 && haystack[i + idx2] == c2 && std::memcmp(haystack + i, needle, nlen) == 0) {
             return i;
         }
     }
@@ -267,8 +266,8 @@ bool IsBase64Body(const uint8_t* HWY_RESTRICT data, size_t len) {
     }
     for (; i < len; ++i) {
         const uint8_t c = data[i];
-        const bool ok = (static_cast<uint8_t>((c | 0x20u) - 'a') < 26u) ||
-                        (static_cast<uint8_t>(c - '0') < 10u) || c == '+' || c == '/';
+        const bool ok = (static_cast<uint8_t>((c | 0x20u) - 'a') < 26u) || (static_cast<uint8_t>(c - '0') < 10u) ||
+                        c == '+' || c == '/';
         if (!ok) {
             return false;
         }

@@ -564,10 +564,9 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleSubscribe(std::
             store->local().unregisterSubscriber(subscriberId);
             if (store->local().isOpen()) {
                 (void)store
-                    ->invoke_on(owner, [ns = std::move(ns), collection = std::move(collection),
-                                        thisShard = thisShard, subscriberId = subscriberId](DocStore& s) {
-                        s.unsubscribe(ns, collection, thisShard, subscriberId);
-                    })
+                    ->invoke_on(owner, [ns = std::move(ns), collection = std::move(collection), thisShard = thisShard,
+                                        subscriberId = subscriberId](
+                                           DocStore& s) { s.unsubscribe(ns, collection, thisShard, subscriberId); })
                     .handle_exception([](std::exception_ptr) {});
             }
         }

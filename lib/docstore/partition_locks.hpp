@@ -41,9 +41,7 @@ public:
         Holder(PartitionLocks* owner, seastar::lw_shared_ptr<Entry> entry, seastar::semaphore_units<> units)
             : owner_(owner), entry_(std::move(entry)), units_(std::move(units)) {}
         Holder(Holder&& o) noexcept
-            : owner_(std::exchange(o.owner_, nullptr)),
-              entry_(std::move(o.entry_)),
-              units_(std::move(o.units_)) {}
+            : owner_(std::exchange(o.owner_, nullptr)), entry_(std::move(o.entry_)), units_(std::move(o.units_)) {}
         Holder& operator=(Holder&& o) noexcept {
             if (this != &o) {
                 release();

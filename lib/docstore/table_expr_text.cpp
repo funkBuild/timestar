@@ -759,7 +759,8 @@ bool projectTopLevelTextToWire(std::string& out, std::string_view stored, const 
     // Track which requested names have been found so we can stop scanning the
     // stored canonical object (unique top-level keys) as soon as every requested
     // attribute has been emitted.
-    uint64_t remainingMask = (count > 0 && count <= 64) ? (count == 64 ? ~uint64_t{0} : ((uint64_t{1} << count) - 1)) : 0;
+    uint64_t remainingMask =
+        (count > 0 && count <= 64) ? (count == 64 ? ~uint64_t{0} : ((uint64_t{1} << count) - 1)) : 0;
     const bool canEarlyStop = (count > 0 && count <= 64);
     while (members.next(m)) {
         bool selected = false;

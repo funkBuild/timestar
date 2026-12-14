@@ -66,9 +66,10 @@ struct WriteRequest {
     const TableSchema* schema = nullptr;
     ItemKey key;
     const AttrValue* keyAttributes = nullptr;  // Update: what a new item starts from
-    const RawKeyAttr* rawKeyAttrs = nullptr;   // Update fast path: lazy key attrs (avoids AttrValue map when item exists)
+    const RawKeyAttr* rawKeyAttrs =
+        nullptr;  // Update fast path: lazy key attrs (avoids AttrValue map when item exists)
     uint8_t rawKeyCount = 0;
-    const AttrValue* item = nullptr;           // Put
+    const AttrValue* item = nullptr;  // Put
     // Put, direct route: the item's stored text, already written by the
     // coordinator. `item` then holds only the attributes the coordinator's
     // declaration names (key and index key attributes), which is all a put

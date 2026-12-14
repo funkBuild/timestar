@@ -581,7 +581,8 @@ seastar::future<> LsmStore::prefixScan(const std::string& prefix, ScanCallback f
 // for the lifetime of the returned future, avoiding a second coroutine frame.
 seastar::future<> LsmStore::scanRange(const std::string& start, const std::string& end, ScanCallback fn) {
     return scanImpl(
-        start, end, [endPtr = &end](std::string_view key) { return endPtr->empty() || key < std::string_view(*endPtr); },
+        start, end,
+        [endPtr = &end](std::string_view key) { return endPtr->empty() || key < std::string_view(*endPtr); },
         std::move(fn));
 }
 
@@ -667,8 +668,9 @@ seastar::future<> LsmStore::scanImpl(const std::string& start, const std::string
     static constexpr size_t kInlineSources = 8;
     std::array<Source, kInlineSources> inlineSources;
     std::unique_ptr<Source[]> overflowSources;
-    Source* const src = totalSources <= kInlineSources ? inlineSources.data()
-                                                       : (overflowSources = std::make_unique<Source[]>(totalSources)).get();
+    Source* const src = totalSources <= kInlineSources
+                            ? inlineSources.data()
+                            : (overflowSources = std::make_unique<Source[]>(totalSources)).get();
     size_t numSources = 0;
 
     if (!memtableEmpty) {
@@ -877,8 +879,9 @@ seastar::future<> LsmStore::scanRangeReverse(const std::string& start, const std
     static constexpr size_t kInlineSources = 6;
     std::array<Source, kInlineSources> inlineSources;
     std::unique_ptr<Source[]> overflowSources;
-    Source* const src = totalSources <= kInlineSources ? inlineSources.data()
-                                                       : (overflowSources = std::make_unique<Source[]>(totalSources)).get();
+    Source* const src = totalSources <= kInlineSources
+                            ? inlineSources.data()
+                            : (overflowSources = std::make_unique<Source[]>(totalSources)).get();
     size_t numSources = 0;
 
     if (!memtableEmpty) {

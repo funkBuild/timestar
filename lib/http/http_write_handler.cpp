@@ -1279,8 +1279,7 @@ tsl::robin_map<std::string, HttpWriteHandler::CoalesceCandidate> HttpWriteHandle
             const size_t tagCount = write.tagsEnd - write.tagsBegin;
 
             const PlainGroupCached* group = nullptr;
-            if (memoValid && memoMeasurement == write.measurement &&
-                sameTags(tags, tagCount, memoTags, memoTagCount)) {
+            if (memoValid && memoMeasurement == write.measurement && sameTags(tags, tagCount, memoTags, memoTagCount)) {
                 group = memoEntry;
             } else {
                 const PlainGroupKey gkey{write.measurement, tags, tagCount,
@@ -1317,7 +1316,8 @@ tsl::robin_map<std::string, HttpWriteHandler::CoalesceCandidate> HttpWriteHandle
                         created.seriesKeyPrefix.push_back('=');
                         created.seriesKeyPrefix.append(tagValue);
                     }
-                    created.sharedTags = std::make_shared<const std::map<std::string, std::string>>(std::move(localTags));
+                    created.sharedTags =
+                        std::make_shared<const std::map<std::string, std::string>>(std::move(localTags));
 
                     // Emplacing into groupCache may rehash and invalidate memoEntry.
                     memoValid = false;

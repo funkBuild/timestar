@@ -312,7 +312,8 @@ seastar::future<std::vector<std::optional<std::string>>> TableOps::batchGet(
             groups[0].shard, [&items = groups[0].items](DocStore& store) { return store.tables().batchGet(items); });
     }
     co_await seastar::parallel_for_each(groups, [this, &out](ShardGroup& g) {
-        return stores_.invoke_on(g.shard, [&items = g.items](DocStore& store) { return store.tables().batchGet(items); })
+        return stores_
+            .invoke_on(g.shard, [&items = g.items](DocStore& store) { return store.tables().batchGet(items); })
             .then([&out, &positions = g.positions](std::vector<std::optional<std::string>> res) {
                 for (size_t i = 0; i < res.size(); ++i) {
                     out[positions[i]] = std::move(res[i]);
@@ -502,7 +503,8 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
         it->positions.push_back(i);
     }
     if (shards.size() > 1) {
-        std::sort(shards.begin(), shards.end(), [](const ShardPlan& a, const ShardPlan& b) { return a.shard < b.shard; });
+        std::sort(shards.begin(), shards.end(),
+                  [](const ShardPlan& a, const ShardPlan& b) { return a.shard < b.shard; });
     }
     for (auto& plan : shards) {
         std::sort(plan.partitions.begin(), plan.partitions.end());
@@ -548,8 +550,9 @@ seastar::future<TransactResult> TableOps::transact(const std::vector<WriteReques
                 std::views::iota(size_t{0}, shards.size()), [this, txn, &shards, &preparedList](size_t idx) {
                     ShardPlan& plan = shards[idx];
                     return stores_
-                        .invoke_on(plan.shard,
-                                   [txn, &plan](DocStore& store) { return store.tables().txnPrepare(txn, plan.actions); })
+                        .invoke_on(
+                            plan.shard,
+                            [txn, &plan](DocStore& store) { return store.tables().txnPrepare(txn, plan.actions); })
                         .then([&preparedList, idx](PrepareResult p) { preparedList[idx] = std::move(p); });
                 });
             for (size_t idx = 0; idx < shards.size(); ++idx) {

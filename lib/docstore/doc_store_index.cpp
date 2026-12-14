@@ -722,9 +722,9 @@ seastar::future<std::optional<DocStore::FindOutcome>> DocStore::findByIndex(
     }
     // A truncated-string bucket or a range can name one id more than once only
     // through a stale entry; either way a document is returned once.
-    idSpans.erase(
-        std::unique(idSpans.begin(), idSpans.end(), [&](const auto& a, const auto& b) { return spanView(a) == spanView(b); }),
-        idSpans.end());
+    idSpans.erase(std::unique(idSpans.begin(), idSpans.end(),
+                              [&](const auto& a, const auto& b) { return spanView(a) == spanView(b); }),
+                  idSpans.end());
 
     uint64_t returnedBytes = 0;
     std::string keyBuf = tablePrefix(prefix, {});

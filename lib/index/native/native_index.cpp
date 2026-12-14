@@ -428,7 +428,6 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesId(SeriesId128 series
 seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesIdCold(SeriesId128 seriesId, const std::string& measurement,
                                                                   const std::map<std::string, std::string>& tags,
                                                                   const std::string& field) {
-
     // A field/tag blob is a read-modify-write transaction, not just an atomic
     // KV put. Keep its snapshot protected through all cold loads and commit.
     // Broadcasts take the same mutex, so neither can overwrite the other's union.
@@ -490,8 +489,7 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesIdCold(SeriesId128 se
             checkpoint.has_value() ? std::optional<uint32_t>(ke::decodeLocalId(*checkpoint)) : std::nullopt;
     }
     const bool needWatermarkPut = !postingsWatermarkCached_.has_value() || localId < *postingsWatermarkCached_;
-    const uint32_t repairFrom =
-        postingsWatermarkCached_.has_value() ? std::min(localId, *postingsWatermarkCached_) : 0;
+    const uint32_t repairFrom = postingsWatermarkCached_.has_value() ? std::min(localId, *postingsWatermarkCached_) : 0;
     if (needWatermarkPut) {
         batch.put(ke::encodePostingsWatermarkKey(), ke::encodeLocalId(repairFrom));
     }
@@ -607,9 +605,8 @@ seastar::future<SeriesId128> NativeIndex::getOrCreateSeriesIdCold(SeriesId128 se
     co_await kvWriteBatch(batch);
     if (needWatermarkPut) {
         postingsWatermarkKnown_ = true;
-        postingsWatermarkCached_ = postingsWatermarkCached_.has_value()
-                                       ? std::min(*postingsWatermarkCached_, repairFrom)
-                                       : repairFrom;
+        postingsWatermarkCached_ =
+            postingsWatermarkCached_.has_value() ? std::min(*postingsWatermarkCached_, repairFrom) : repairFrom;
     }
     schemaCommitted = true;
     seriesCacheInsert(seriesId);

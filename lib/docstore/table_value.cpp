@@ -292,8 +292,7 @@ std::optional<std::string> parseWireNumber(std::string_view text, double& out) {
                     return std::nullopt;
                 }
                 static constexpr double kPow10[16] = {
-                    1.0,    1e1,    1e2,    1e3,    1e4,    1e5,    1e6,    1e7,
-                    1e8,    1e9,    1e10,   1e11,   1e12,   1e13,   1e14,   1e15,
+                    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
                 };
                 double v = static_cast<double>(mantissa);
                 if (fracDigits > 0) {
@@ -440,10 +439,9 @@ bool isCanonicalBase64(std::string_view text) {
     } else {
         size_t i = 0;
         for (; i + 8 <= body; i += 8) {
-            const int8_t acc = static_cast<int8_t>(kB64Decode.v[p[i]] | kB64Decode.v[p[i + 1]] |
-                                                   kB64Decode.v[p[i + 2]] | kB64Decode.v[p[i + 3]] |
-                                                   kB64Decode.v[p[i + 4]] | kB64Decode.v[p[i + 5]] |
-                                                   kB64Decode.v[p[i + 6]] | kB64Decode.v[p[i + 7]]);
+            const int8_t acc = static_cast<int8_t>(
+                kB64Decode.v[p[i]] | kB64Decode.v[p[i + 1]] | kB64Decode.v[p[i + 2]] | kB64Decode.v[p[i + 3]] |
+                kB64Decode.v[p[i + 4]] | kB64Decode.v[p[i + 5]] | kB64Decode.v[p[i + 6]] | kB64Decode.v[p[i + 7]]);
             if (acc < 0) [[unlikely]] {
                 return false;
             }

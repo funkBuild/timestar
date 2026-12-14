@@ -1088,8 +1088,8 @@ seastar::future<QueryPage> DocStore::queryDocuments(std::string_view ns, std::st
         page.explain.route = "scan";
         if (matcher.empty()) {
             if (state && state->approxBytes > 0) {
-                page.documents.reserve(static_cast<size_t>(
-                    std::min<uint64_t>(state->approxBytes + state->approxDocs, options.pageBytes)));
+                page.documents.reserve(
+                    static_cast<size_t>(std::min<uint64_t>(state->approxBytes + state->approxDocs, options.pageBytes)));
             } else {
                 page.documents.reserve(2048);
             }
@@ -1954,13 +1954,11 @@ void DocStore::publish(const std::string& prefix, std::vector<ChangeEvent>& even
         const unsigned targetShard = it->first;
         auto sinkIds = std::move(it.value());
         auto texts = remoteTexts;  // copied once per remote shard
-        (void)seastar::try_with_gate(
-            gate_, [this, targetShard, ids = std::move(sinkIds), texts = std::move(texts)]() mutable {
-                return container().invoke_on(
-                    targetShard, [ids = std::move(ids), texts = std::move(texts)](DocStore& remote) {
-                        remote.deliverFeedBatch(ids, texts);
-                    });
-            }).handle_exception([](std::exception_ptr) {});
+        (void)seastar::try_with_gate(gate_, [this, targetShard, ids = std::move(sinkIds),
+                                             texts = std::move(texts)]() mutable {
+            return container().invoke_on(targetShard, [ids = std::move(ids), texts = std::move(texts)](
+                                                          DocStore& remote) { remote.deliverFeedBatch(ids, texts); });
+        }).handle_exception([](std::exception_ptr) {});
     }
 }
 

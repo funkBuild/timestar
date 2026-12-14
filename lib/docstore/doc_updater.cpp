@@ -664,8 +664,8 @@ bool rewriteDocObject(std::string_view object, const std::vector<const TextEdit*
                         if (!readNumericOperandText(val, fb, cur)) {
                             return false;
                         }
-                        const double next = here->kind == TextEdit::Kind::Inc ? (cur + here->operand)
-                                                                              : (cur * here->operand);
+                        const double next =
+                            here->kind == TextEdit::Kind::Inc ? (cur + here->operand) : (cur * here->operand);
                         separate();
                         out.append(memberBegin, keyColonLen);
                         if (std::isfinite(next)) {
