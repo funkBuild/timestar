@@ -108,8 +108,8 @@ When all tests pass, you should see:
   `timestar_e2e_test` 45, `timestar_http_test` 38 (`timestar_test` is unit + integration + e2e +
   perf in one binary: 4142+)
 - **Jest Tests**: 198 tests from 14 test suites, all passing. The document-store suites are
-  skipped unless asked for: `TIMESTAR_DOCSTORE=1` adds `docstore_api` (18) and the transport half of
-  `dynamodb_api` (5); with `DYNAMODB_LOCAL_URL` as well, all 19 of `dynamodb_api` run — 235 tests in
+  skipped unless asked for: `TIMESTAR_DOCSTORE=1` adds `docstore_api` (19) and the transport half of
+  `dynamodb_api` (5); with `DYNAMODB_LOCAL_URL` as well, all 19 of `dynamodb_api` run — 236 tests in
   16 suites.
 - **Standalone Tests**: 8 tests, all passing
 - A plain `make` builds every target, including `test/benchmark/*`; `ctest -L benchmark` runs

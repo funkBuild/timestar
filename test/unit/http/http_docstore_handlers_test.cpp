@@ -404,6 +404,61 @@ SEASTAR_TEST_F(DocStoreHttpTest, IndexReportEndpoint) {
     });
 }
 
+SEASTAR_TEST_F(DocStoreHttpTest, ListsANamespacesCollections) {
+    co_await withHarness([](Harness& h) -> seastar::future<> {
+        const auto none = co_await h.docCall(op::GET, P("p1"));
+        EXPECT_EQ(none.status, 200);
+        EXPECT_EQ(none.body, R"({"status":"success","collections":[],"count":0})");
+
+        // Enough names to land on every shard, several documents each so that
+        // the scan has something to skip, and neighbours on both sides.
+        std::set<std::string> expected;
+        const std::vector<std::string> namespaces = P("p1", "p0", "p10", "p2");
+        for (int i = 0; i < 60; ++i) {
+            const std::string name = "c" + std::to_string(i);
+            expected.insert(name);
+            const std::string docs = R"({"documents":[{"id":"a"},{"id":"b"},{"id":"c"}]})";
+            for (const auto& ns : namespaces) {
+                const std::string coll = ns == "p1" ? name : "other-" + name;
+                EXPECT_EQ((co_await h.docCall(op::POST, P(ns, coll, "insert"), docs)).status, 200);
+            }
+        }
+        const std::vector<std::string> oddNames = P("a/b", "quo\"te", "c1 x");
+        for (const auto& odd : oddNames) {
+            expected.insert(odd);
+            EXPECT_EQ((co_await h.docCall(op::POST, P("p1", odd, "insert"), R"({"document":{"id":"x"}})")).status, 200);
+        }
+        // A keyed table's partition is not a collection; one that also holds
+        // documents is.
+        (void)co_await h.kvCall(op::PUT, P("p1", "T", "just-keyed", "items", "k"), "{}", kJson);
+        (void)co_await h.kvCall(op::PUT, P("p1", "T", "c5", "items", "k"), "{}", kJson);
+        // An emptied collection is gone.
+        EXPECT_EQ((co_await h.docCall(op::POST, P("p1", "c7", "delete"), R"({"query":{}})")).status, 200);
+        expected.erase("c7");
+
+        const auto check = [&](const Response& r) {
+            EXPECT_EQ(r.status, 200);
+            const auto v = parse(r.body);
+            std::vector<std::string> got;
+            for (const auto& n : *field(v, "collections").get_if<JsonArray>()) {
+                got.push_back(*n.get_if<std::string>());
+            }
+            EXPECT_EQ(got, std::vector<std::string>(expected.begin(), expected.end())) << "complete, and in order";
+            EXPECT_EQ(*field(v, "count").get_if<double>(), static_cast<double>(expected.size()));
+        };
+        check(co_await h.docCall(op::GET, P("p1")));
+        // The same once everything is in SSTables and compacted.
+        co_await h.stores.invoke_on_all([](DocStore& s) { return s.flush(); });
+        check(co_await h.docCall(op::GET, P("p1")));
+        co_await h.stores.invoke_on_all([](DocStore& s) { return s.compact(); });
+        check(co_await h.docCall(op::GET, P("p1")));
+
+        EXPECT_EQ((co_await h.docCall(op::GET, P(""))).status, 400);
+        EXPECT_EQ((co_await h.docCall(op::GET, P(std::string(kMaxNameBytes + 1, 'n')))).status, 400);
+        EXPECT_EQ((co_await h.docCall(op::POST, P("p1"), "{}")).status, 404);
+    });
+}
+
 // Requests are routed by (ns, collection) alone: whichever shard a collection
 // lands on, the handler reaches it.
 SEASTAR_TEST_F(DocStoreHttpTest, CollectionsOnEveryShardAreReachable) {

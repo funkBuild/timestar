@@ -145,6 +145,12 @@ struct DocWriteResult {
     uint64_t written = 0;   // documents actually written / removed
 };
 
+// This shard's collections in one namespace.
+struct CollectionList {
+    Status status = Status::Ok;
+    std::vector<std::string> names;  // in no useful order: by virtual shard, then name
+};
+
 struct IndexInfo {
     uint8_t id = 0;
     std::string path;
@@ -214,6 +220,10 @@ public:
                                                     const Matcher& matcher, const Updater& updater);
     seastar::future<DocWriteResult> deleteDocuments(std::string_view ns, std::string_view collection,
                                                     const Matcher& matcher);
+    // Names of the namespace's collections that hold at least one document and
+    // that this shard owns. Reads one key per collection (and one per virtual
+    // shard without any), never the documents.
+    seastar::future<CollectionList> listCollections(std::string_view ns);
 
     // ------------------------------------------------------------- change feed
     // Registers a subscriber whose FeedSubscriber lives on `subscriberShard`

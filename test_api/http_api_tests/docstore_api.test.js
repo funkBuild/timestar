@@ -307,6 +307,22 @@ describeDocstore('Document collections (/docdb)', () => {
     expect((await query('daily', {})).documents).toEqual([]);
   });
 
+  test('a namespace lists its collections', async () => {
+    const ns = `${NS}-list`;
+    const list = async () => json(await client.get(`/docdb/${ns}`));
+    expect(await list()).toEqual({ status: 'success', collections: [], count: 0 });
+
+    const names = ['b', 'a/b', 'a', 'c d'];
+    for (const name of names) {
+      const res = await post(`/docdb/${ns}/${encodeURIComponent(name)}/insert`, { documents: [{ id: '1' }, { id: '2' }] });
+      expect(res.status).toBe(200);
+    }
+    expect(await list()).toEqual({ status: 'success', collections: ['a', 'a/b', 'b', 'c d'], count: 4 });
+
+    await post(`/docdb/${ns}/b/delete`, { query: {} });
+    expect((await list()).collections).toEqual(['a', 'a/b', 'c d']);
+  });
+
   test('the index report is available for any collection', async () => {
     const res = await client.get(coll('valves', 'indexes'));
     expect(res.status).toBe(200);
