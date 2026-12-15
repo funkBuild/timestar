@@ -26,7 +26,7 @@ public:
     explicit LRUCache(size_t maxBytes) : maxBytes_(maxBytes) {}
 
     // Returns nullptr if not found; promotes to front on hit
-    Value* get(const Key& key) {
+    const Value* get(const Key& key) {
         auto it = map_.find(key);
         if (it == map_.end())
             return nullptr;
@@ -38,7 +38,7 @@ public:
     // Insert or update; evicts LRU entries until under budget.
     // Returns a stable pointer to the inserted/updated value (valid until the
     // entry is evicted or erased), saving callers a second lookup.
-    Value* put(const Key& key, Value value) {
+    const Value* put(const Key& key, Value value) {
         size_t entrySize = estimateEntrySize(key, value);
 
         auto it = map_.find(key);

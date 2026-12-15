@@ -8,7 +8,12 @@
 #include "../docstore/docstore_seastar_util.hpp"
 #include "shard_count.hpp"
 
+#include <chrono>
+#include <seastar/core/seastar.hh>
 #include <seastar/core/sharded.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/timer.hh>
+#include <seastar/net/inet_address.hh>
 #include <set>
 
 using namespace timestar::docstore;
@@ -70,7 +75,8 @@ struct Harness {
             params[seastar::sstring(k)].push_back(seastar::sstring(v));
         }
         req->set_query_params(std::move(params));
-        auto rep = co_await kv->handle(method, std::move(path), std::move(req), std::make_unique<seastar::http::reply>());
+        auto rep =
+            co_await kv->handle(method, std::move(path), std::move(req), std::make_unique<seastar::http::reply>());
         co_return toResponse(std::move(rep));
     }
 
@@ -98,7 +104,6 @@ seastar::future<> withHarness(Body body) {
         std::rethrow_exception(failure);
     }
 }
-
 
 // Built by plain function calls rather than braced lists at the call site:
 // GCC 15 crashes (ICE in gimple_add_tmp_var) on an initializer-list temporary
@@ -237,9 +242,9 @@ SEASTAR_TEST_F(DocStoreHttpTest, KvDocumentCondition) {
                                                                     {"If-Doc-Match", std::move(query)}};
         };
         EXPECT_EQ((co_await h.kvCall(op::PUT, item, R"({"version":5})", with(R"({"version":5})"))).status, 412);
-        EXPECT_EQ((co_await h.kvCall(op::PUT, item, R"({"version":4,"reported":{"t":2}})", with(R"({"version":4})")))
-                      .status,
-                  200);
+        EXPECT_EQ(
+            (co_await h.kvCall(op::PUT, item, R"({"version":4,"reported":{"t":2}})", with(R"({"version":4})"))).status,
+            200);
         EXPECT_EQ((co_await h.kvCall(op::PUT, item, "{}", with("{not json"))).status, 400);
         EXPECT_EQ((co_await h.kvCall(op::PUT, item, "{}", with(R"({"version":{"$in":[4]}})"))).status, 400);
         EXPECT_EQ((co_await h.kvCall(op::GET, item)).body, R"({"version":4,"reported":{"t":2}})");
@@ -253,27 +258,30 @@ SEASTAR_TEST_F(DocStoreHttpTest, KvListAndDeleteAll) {
             (void)co_await h.kvCall(op::PUT, P("prod", "DeviceShadow", "device-1", "items", name),
                                     std::string(R"({"name":")") + name + "\"}", kJson);
         }
-        (void)co_await h.kvCall(op::PUT, P("prod", "Blobs", "device-1", "items", "raw"), std::string("\x00\xff\x10", 3));
+        (void)co_await h.kvCall(op::PUT, P("prod", "Blobs", "device-1", "items", "raw"),
+                                std::string("\x00\xff\x10", 3));
         (void)co_await h.kvCall(op::PUT, P("prod", "DeviceShadow", "device-2", "items", "default"), "{}", kJson);
 
         auto list = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"));
         EXPECT_EQ(list.status, 200);
-        EXPECT_EQ(list.body,
-                  R"({"status":"success","items":[{"sortKey":"alarms","rev":1,"value":{"name":"alarms"}},)"
-                  R"({"sortKey":"config","rev":1,"value":{"name":"config"}},)"
-                  R"({"sortKey":"default","rev":1,"value":{"name":"default"}}],"count":3})");
+        EXPECT_EQ(list.body, R"({"status":"success","items":[{"sortKey":"alarms","rev":1,"value":{"name":"alarms"}},)"
+                             R"({"sortKey":"config","rev":1,"value":{"name":"config"}},)"
+                             R"({"sortKey":"default","rev":1,"value":{"name":"default"}}],"count":3})");
 
         // Bytes are listed as base64.
         auto blobs = co_await h.kvCall(op::GET, P("prod", "Blobs", "device-1", "items"));
-        EXPECT_EQ(blobs.body, R"({"status":"success","items":[{"sortKey":"raw","rev":1,"valueBase64":"AP8Q"}],"count":1})");
+        EXPECT_EQ(blobs.body,
+                  R"({"status":"success","items":[{"sortKey":"raw","rev":1,"valueBase64":"AP8Q"}],"count":1})");
 
         // Paging and prefix.
-        auto page1 = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"), "", pairs(), pairs("limit", "2"));
+        auto page1 = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"), "", pairs(),
+                                       pairs("limit", "2"));
         EXPECT_NE(page1.body.find(R"("count":2,"next":"config")"), std::string::npos) << page1.body;
         auto page2 = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"), "", {},
                                        pairs("limit", "2", "after", "config"));
         EXPECT_NE(page2.body.find(R"("count":1})"), std::string::npos) << page2.body;
-        auto pfx = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"), "", pairs(), pairs("prefix", "de"));
+        auto pfx = co_await h.kvCall(op::GET, P("prod", "DeviceShadow", "device-1", "items"), "", pairs(),
+                                     pairs("prefix", "de"));
         EXPECT_NE(pfx.body.find(R"("count":1})"), std::string::npos) << pfx.body;
 
         auto removed = co_await h.kvCall(op::DELETE, P("prod", "DeviceShadow", "device-1", "items"));
@@ -307,9 +315,8 @@ SEASTAR_TEST_F(DocStoreHttpTest, DocumentLifecycle) {
             op::POST, path("insert"),
             R"({"documents":[{"id":"v2","controller":{"type":"mqtt"}},{"id":"v1","controller":{"type":"lorawan"}}]})");
         EXPECT_EQ(inserted.status, 200);
-        EXPECT_EQ(inserted.body,
-                  R"({"status":"success","documents":[{"id":"v2","controller":{"type":"mqtt"}},)"
-                  R"({"id":"v1","controller":{"type":"lorawan"}}],"count":2,"written":2})");
+        EXPECT_EQ(inserted.body, R"({"status":"success","documents":[{"id":"v2","controller":{"type":"mqtt"}},)"
+                                 R"({"id":"v1","controller":{"type":"lorawan"}}],"count":2,"written":2})");
 
         auto one = co_await h.docCall(op::POST, path("insert"), R"({"document":{"name":"no id"}})");
         EXPECT_EQ(one.status, 200);
@@ -319,8 +326,8 @@ SEASTAR_TEST_F(DocStoreHttpTest, DocumentLifecycle) {
         EXPECT_EQ(all.status, 200);
         EXPECT_NE(all.body.find(R"("count":3)"), std::string::npos);
 
-        auto lorawan = co_await h.docCall(op::POST, path("query"),
-                                          R"({"query":{"controller.type":"lorawan"},"explain":true})");
+        auto lorawan =
+            co_await h.docCall(op::POST, path("query"), R"({"query":{"controller.type":"lorawan"},"explain":true})");
         EXPECT_TRUE(lorawan.body.starts_with(
             R"({"status":"success","documents":[{"id":"v1","controller":{"type":"lorawan"}}],"count":1,)"
             R"("explain":{"route":"scan","examined":3,"examinedBytes":)"))
@@ -330,15 +337,16 @@ SEASTAR_TEST_F(DocStoreHttpTest, DocumentLifecycle) {
         auto limited = co_await h.docCall(op::POST, path("query"), R"({"query":{},"limit":2})");
         EXPECT_NE(limited.body.find(R"("count":2,"next":)"), std::string::npos) << limited.body;
 
-        auto updated = co_await h.docCall(op::POST, path("update"),
-                                          R"({"query":{"id":"v1"},"update":{"$set":{"open":true}}})");
+        auto updated =
+            co_await h.docCall(op::POST, path("update"), R"({"query":{"id":"v1"},"update":{"$set":{"open":true}}})");
         EXPECT_EQ(updated.body,
                   R"({"status":"success","documents":[{"id":"v1","controller":{"type":"lorawan"},"open":true}],)"
                   R"("count":1,"written":1})");
 
         auto deleted = co_await h.docCall(op::POST, path("delete"), R"({"query":{"id":"v2"}})");
-        EXPECT_EQ(deleted.body,
-                  R"({"status":"success","documents":[{"id":"v2","controller":{"type":"mqtt"}}],"count":1,"written":1})");
+        EXPECT_EQ(
+            deleted.body,
+            R"({"status":"success","documents":[{"id":"v2","controller":{"type":"mqtt"}}],"count":1,"written":1})");
         EXPECT_NE((co_await h.docCall(op::POST, path("query"), R"({"query":{}})")).body.find(R"("count":2)"),
                   std::string::npos);
     });
@@ -357,7 +365,8 @@ SEASTAR_TEST_F(DocStoreHttpTest, DocumentErrorsAreVisible) {
         EXPECT_EQ((co_await h.docCall(op::POST, path("query"), "not json")).status, 400);
         EXPECT_EQ((co_await h.docCall(op::POST, path("query"), R"({"query":{},"limit":0})")).status, 400);
         EXPECT_EQ((co_await h.docCall(op::POST, path("query"), R"({"query":{},"after":5})")).status, 400);
-        EXPECT_EQ((co_await h.docCall(op::POST, path("update"), R"({"query":{}})")).status, 400) << "update is required";
+        EXPECT_EQ((co_await h.docCall(op::POST, path("update"), R"({"query":{}})")).status, 400)
+            << "update is required";
         EXPECT_EQ((co_await h.docCall(op::POST, path("update"), R"({"query":{},"update":{"$bogus":{"a":1}}})")).status,
                   400);
         EXPECT_EQ((co_await h.docCall(op::POST, path("delete"), R"({})")).status, 400)
@@ -408,10 +417,439 @@ SEASTAR_TEST_F(DocStoreHttpTest, CollectionsOnEveryShardAreReachable) {
             EXPECT_EQ(ins.status, 200);
         }
         for (int i = 0; i < 40; ++i) {
-            auto q = co_await h.docCall(op::POST, P("proj", "coll-" + std::to_string(i), "query"), R"({"query":{"id":"only"}})");
+            auto q = co_await h.docCall(op::POST, P("proj", "coll-" + std::to_string(i), "query"),
+                                        R"({"query":{"id":"only"}})");
             EXPECT_EQ(q.body, "{\"status\":\"success\",\"documents\":[{\"id\":\"only\",\"n\":" + std::to_string(i) +
                                   "}],\"count\":1}");
         }
         EXPECT_EQ(owners.size(), std::min<size_t>(timestar::shardCount(), 40));
     });
+}
+
+namespace {
+
+seastar::future<std::pair<std::unique_ptr<seastar::httpd::http_server>, seastar::socket_address>> startTestHttpServer(
+    HttpDocDbHandler& handler, unsigned fixedShard, const char* name) {
+    auto server = std::make_unique<seastar::httpd::http_server>(name);
+    handler.registerRoutes(server->_routes);
+    seastar::listen_options lo;
+    lo.reuse_address = true;
+    lo.lba = seastar::server_socket::load_balancing_algorithm::fixed;
+    lo.fixed_cpu = fixedShard;
+    co_await server->listen(seastar::socket_address(seastar::net::inet_address("127.0.0.1"), 0), lo);
+    auto addr = server->listening_addresses().front();
+    co_return std::make_pair(std::move(server), addr);
+}
+
+// Decode chunked transfer-encoding framing from a raw HTTP/1.1 response body
+// (everything after "\r\n\r\n") into plain payload bytes.
+std::string decodeChunkedPrefix(std::string_view raw) {
+    const size_t headerEnd = raw.find("\r\n\r\n");
+    if (headerEnd == std::string_view::npos) {
+        return {};
+    }
+    std::string_view p = raw.substr(headerEnd + 4);
+    std::string out;
+    while (!p.empty()) {
+        const size_t crlf = p.find("\r\n");
+        if (crlf == std::string_view::npos) {
+            break;
+        }
+        size_t chunkLen = 0;
+        for (size_t i = 0; i < crlf; ++i) {
+            char c = p[i];
+            if (c == ';') {
+                break;
+            }
+            chunkLen <<= 4;
+            if (c >= '0' && c <= '9') {
+                chunkLen |= static_cast<size_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                chunkLen |= static_cast<size_t>(10 + c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                chunkLen |= static_cast<size_t>(10 + c - 'A');
+            } else {
+                return out;
+            }
+        }
+        p.remove_prefix(crlf + 2);
+        if (chunkLen == 0) {
+            break;
+        }
+        if (p.size() < chunkLen) {
+            out.append(p.data(), p.size());
+            break;
+        }
+        out.append(p.data(), chunkLen);
+        p.remove_prefix(chunkLen);
+        if (p.size() >= 2 && p[0] == '\r' && p[1] == '\n') {
+            p.remove_prefix(2);
+        }
+    }
+    return out;
+}
+
+bool decodedContainsCompleteFrame(std::string_view wire, std::string_view needle) {
+    const std::string body = decodeChunkedPrefix(wire);
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    if (needle.ends_with("\n\n")) {
+        return true;
+    }
+    return body.find("\n\n", pos + needle.size()) != std::string::npos;
+}
+
+// Reads from a TCP stream until the decoded chunked body contains a complete
+// SSE frame matching `needle`, EOF, or `timeout`. On timeout, shuts down the
+// socket's input side so the in-flight `in.read()` settles before returning
+// (preventing use-after-free of `in`/`sock` on cleanup).
+seastar::future<bool> readUntilDecoded(seastar::connected_socket& sock, seastar::input_stream<char>& in,
+                                       std::string& wire, std::string_view needle,
+                                       std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+    bool timedOut = false;
+    seastar::timer<> timer([&sock, &timedOut] {
+        timedOut = true;
+        sock.shutdown_input();
+    });
+    timer.arm(timeout);
+    while (!decodedContainsCompleteFrame(wire, needle)) {
+        seastar::temporary_buffer<char> chunk;
+        try {
+            chunk = co_await in.read();
+        } catch (...) {
+            timer.cancel();
+            if (timedOut) {
+                co_return false;
+            }
+            throw;
+        }
+        if (chunk.empty()) {
+            timer.cancel();
+            co_return !timedOut && decodedContainsCompleteFrame(wire, needle);
+        }
+        wire.append(chunk.get(), chunk.size());
+    }
+    timer.cancel();
+    co_return true;
+}
+
+// Reads until EOF or timeout. Always settles the pending `in.read()` before returning.
+seastar::future<bool> readUntilEof(seastar::connected_socket& sock, seastar::input_stream<char>& in, std::string& wire,
+                                   std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+    bool timedOut = false;
+    seastar::timer<> timer([&sock, &timedOut] {
+        timedOut = true;
+        sock.shutdown_input();
+    });
+    timer.arm(timeout);
+    while (true) {
+        seastar::temporary_buffer<char> chunk;
+        try {
+            chunk = co_await in.read();
+        } catch (...) {
+            timer.cancel();
+            if (timedOut) {
+                co_return false;
+            }
+            throw;
+        }
+        if (chunk.empty()) {
+            timer.cancel();
+            co_return !timedOut;
+        }
+        wire.append(chunk.get(), chunk.size());
+    }
+}
+
+std::vector<Json> extractSseChangeEvents(std::string_view body) {
+    std::vector<Json> events;
+    constexpr std::string_view kPrefix = "event: change\ndata: ";
+    size_t pos = 0;
+    while ((pos = body.find(kPrefix, pos)) != std::string_view::npos) {
+        pos += kPrefix.size();
+        const size_t end = body.find("\n\n", pos);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        events.push_back(parse(body.substr(pos, end - pos)));
+        pos = end + 2;
+    }
+    return events;
+}
+
+// Pick a collection name whose owner shard differs from `thisShard` when
+// running on multiple shards, so cross-shard subscribe/publish is covered.
+std::string pickCollection(std::string_view ns, unsigned thisShard) {
+    if (timestar::shardCount() > 1) {
+        for (int i = 0; i < 64; ++i) {
+            std::string c = "feed-" + std::to_string(i);
+            if (ownerShard(ns, c) != thisShard) {
+                return c;
+            }
+        }
+    }
+    return "feed-0";
+}
+
+seastar::future<bool> waitForZeroSubscribers(seastar::sharded<DocStore>& stores, unsigned localShard,
+                                             unsigned ownerShardId) {
+    for (int i = 0; i < 100; ++i) {
+        const size_t localCnt =
+            co_await stores.invoke_on(localShard, [](DocStore& s) { return s.localSubscriberCount(); });
+        const size_t ownerCnt =
+            co_await stores.invoke_on(ownerShardId, [](DocStore& s) { return s.feedSubscriberCount(); });
+        if (localCnt == 0 && ownerCnt == 0) {
+            co_return true;
+        }
+        co_await seastar::sleep(std::chrono::milliseconds(20));
+    }
+    co_return false;
+}
+
+}  // namespace
+
+// Full HTTP-level SSE test for GET /docdb/{ns}/{collection}/subscribe:
+// verifies the stream stays open after `retry: 5000`, emits `event: resync`,
+// delivers live INSERT / UPDATE / DELETE `event: change` frames (including
+// cross-shard delivery when smp > 1), and unregisters cleanly on shutdown.
+SEASTAR_TEST_F(DocStoreHttpTest, SubscribeStreamsResyncAndLiveChangesOverHttp) {
+    co_await withHarness([](Harness& h) -> seastar::future<> {
+        const unsigned thisShard = seastar::this_shard_id();
+        const std::string coll = pickCollection("proj", thisShard);
+        const unsigned owner = ownerShard("proj", coll);
+
+        auto [server, addr] = co_await startTestHttpServer(*h.docdb, thisShard, "docdb_sse_test");
+
+        std::exception_ptr failure;
+        try {
+            auto sock = co_await seastar::connect(addr);
+            auto in = sock.input();
+            auto out = sock.output();
+
+            std::exception_ptr streamFailure;
+            try {
+                const std::string req = "GET /docdb/proj/" + coll +
+                                        "/subscribe HTTP/1.1\r\n"
+                                        "Host: localhost\r\n"
+                                        "Accept: text/event-stream\r\n"
+                                        "Connection: close\r\n\r\n";
+                co_await out.write(req.data(), req.size());
+                co_await out.flush();
+
+                std::string wire;
+                // Must receive initial retry preamble AND event: resync without closing.
+                const bool gotResync =
+                    co_await readUntilDecoded(sock, in, wire, "event: resync\ndata: {\"resync\":true}\n\n");
+                EXPECT_TRUE(gotResync) << "Did not receive initial resync frame; wire=" << wire;
+                const size_t headerEnd = wire.find("\r\n\r\n");
+                EXPECT_NE(headerEnd, std::string::npos) << wire;
+                const std::string headers = headerEnd == std::string::npos ? "" : wire.substr(0, headerEnd);
+                EXPECT_NE(headers.find("HTTP/1.1 200 OK"), std::string::npos) << headers;
+                EXPECT_NE(headers.find("Content-Type: text/event-stream"), std::string::npos) << headers;
+                EXPECT_NE(headers.find("Cache-Control: no-cache"), std::string::npos) << headers;
+                EXPECT_NE(decodeChunkedPrefix(wire).find("retry: 5000\n\n"), std::string::npos) << wire;
+
+                EXPECT_EQ(h.stores.local().localSubscriberCount(), 1u);
+                EXPECT_EQ((co_await h.stores.invoke_on(owner, [](DocStore& s) { return s.feedSubscriberCount(); })),
+                          1u);
+
+                // 1. Live INSERT event
+                auto ins = co_await h.docCall(op::POST, P("proj", coll, "insert"),
+                                              R"({"document":{"id":"doc1","status":"open","v":1}})");
+                EXPECT_EQ(ins.status, 200);
+                EXPECT_TRUE(co_await readUntilDecoded(sock, in, wire, "\"operation\":\"INSERT\"")) << "wire=" << wire;
+
+                // 2. Live UPDATE event
+                auto upd = co_await h.docCall(op::POST, P("proj", coll, "update"),
+                                              R"({"query":{"id":"doc1"},"update":{"$set":{"status":"closed","v":2}}})");
+                EXPECT_EQ(upd.status, 200);
+                EXPECT_TRUE(co_await readUntilDecoded(sock, in, wire, "\"operation\":\"UPDATE\"")) << "wire=" << wire;
+
+                // 3. Live DELETE event
+                auto del = co_await h.docCall(op::POST, P("proj", coll, "delete"), R"({"query":{"id":"doc1"}})");
+                EXPECT_EQ(del.status, 200);
+                EXPECT_TRUE(co_await readUntilDecoded(sock, in, wire, "\"operation\":\"DELETE\"")) << "wire=" << wire;
+
+                // Verify decoded SSE body contains resync followed by parsed INSERT/UPDATE/DELETE payloads.
+                const std::string body = decodeChunkedPrefix(wire);
+                const size_t posResync = body.find("event: resync\ndata: {\"resync\":true}\n\n");
+                const size_t posFirstChange = body.find("event: change\ndata: ");
+                EXPECT_NE(posResync, std::string::npos) << body;
+                EXPECT_NE(posFirstChange, std::string::npos) << body;
+                EXPECT_LT(posResync, posFirstChange);
+
+                const auto events = extractSseChangeEvents(body);
+                EXPECT_EQ(events.size(), 3u) << body;
+                if (events.size() == 3u) {
+                    EXPECT_EQ(*field(events[0], "operation").get_if<std::string>(), "INSERT");
+                    EXPECT_EQ(*field(events[0], "id").get_if<std::string>(), "doc1");
+                    EXPECT_EQ(*field(field(events[0], "document"), "status").get_if<std::string>(), "open");
+                    EXPECT_EQ(*field(field(events[0], "document"), "v").get_if<double>(), 1.0);
+                    EXPECT_TRUE(field(events[0], "previous").holds<Json::null_t>());
+
+                    EXPECT_EQ(*field(events[1], "operation").get_if<std::string>(), "UPDATE");
+                    EXPECT_EQ(*field(events[1], "id").get_if<std::string>(), "doc1");
+                    EXPECT_EQ(*field(field(events[1], "document"), "status").get_if<std::string>(), "closed");
+                    EXPECT_EQ(*field(field(events[1], "document"), "v").get_if<double>(), 2.0);
+                    EXPECT_EQ(*field(field(events[1], "previous"), "status").get_if<std::string>(), "open");
+                    EXPECT_EQ(*field(field(events[1], "previous"), "v").get_if<double>(), 1.0);
+
+                    EXPECT_EQ(*field(events[2], "operation").get_if<std::string>(), "DELETE");
+                    EXPECT_EQ(*field(events[2], "id").get_if<std::string>(), "doc1");
+                    EXPECT_TRUE(field(events[2], "document").holds<Json::null_t>());
+                    EXPECT_EQ(*field(field(events[2], "previous"), "status").get_if<std::string>(), "closed");
+                    EXPECT_EQ(*field(field(events[2], "previous"), "v").get_if<double>(), 2.0);
+                }
+
+                // Graceful shutdown closes the stream cleanly and unregisters both shards.
+                h.docdb->beginShutdown();
+                co_await h.stores.invoke_on_all([](DocStore& s) { s.closeSubscribers(); });
+                EXPECT_TRUE(co_await readUntilEof(sock, in, wire));
+                EXPECT_TRUE(co_await waitForZeroSubscribers(h.stores, thisShard, owner));
+            } catch (...) {
+                streamFailure = std::current_exception();
+            }
+
+            try {
+                co_await out.close();
+            } catch (...) {}
+            try {
+                co_await in.close();
+            } catch (...) {}
+            if (streamFailure) {
+                std::rethrow_exception(streamFailure);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+
+        h.docdb->beginShutdown();
+        co_await h.stores.invoke_on_all([](DocStore& s) { s.closeSubscribers(); });
+        co_await server->stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
+// Verifies both disconnect cleanup paths:
+//  1) Reply destroyed before Seastar invokes the body writer (SubState::~SubState)
+//  2) Client disconnects mid-stream (write failure inside write_body)
+SEASTAR_TEST_F(DocStoreHttpTest, SubscribeCleansUpOnEarlyDisconnectAndUnusedReply) {
+    co_await withHarness([](Harness& h) -> seastar::future<> {
+        const unsigned thisShard = seastar::this_shard_id();
+        const std::string coll = pickCollection("proj", thisShard);
+        const unsigned owner = ownerShard("proj", coll);
+
+        // Part 1: Reply destroyed without invoking _body_writer -> ~SubState cleans up.
+        {
+            auto req = std::make_unique<seastar::http::request>();
+            auto rep = co_await h.docdb->handle(op::GET, P("proj", coll, "subscribe"), std::move(req),
+                                                std::make_unique<seastar::http::reply>());
+            EXPECT_EQ(static_cast<int>(rep->_status), 200);
+            EXPECT_EQ(h.stores.local().localSubscriberCount(), 1u);
+            EXPECT_EQ((co_await h.stores.invoke_on(owner, [](DocStore& s) { return s.feedSubscriberCount(); })), 1u);
+        }
+        EXPECT_TRUE(co_await waitForZeroSubscribers(h.stores, thisShard, owner))
+            << "Destroying unused subscribe reply must unregister subscriber on both shards";
+
+        // Part 2: Client disconnects mid-stream over real HTTP -> server cleans up.
+        auto [server, addr] = co_await startTestHttpServer(*h.docdb, thisShard, "docdb_sse_disc_test");
+
+        std::exception_ptr failure;
+        try {
+            // Scope sock/in/out so ~connected_socket() closes the underlying fd
+            // immediately after the streams are closed.
+            {
+                auto sock = co_await seastar::connect(addr);
+                auto in = sock.input();
+                auto out = sock.output();
+
+                std::exception_ptr streamFailure;
+                try {
+                    const std::string req = "GET /docdb/proj/" + coll +
+                                            "/subscribe HTTP/1.1\r\n"
+                                            "Host: localhost\r\n\r\n";
+                    co_await out.write(req.data(), req.size());
+                    co_await out.flush();
+
+                    std::string wire;
+                    EXPECT_TRUE(
+                        co_await readUntilDecoded(sock, in, wire, "event: resync\ndata: {\"resync\":true}\n\n"));
+                } catch (...) {
+                    streamFailure = std::current_exception();
+                }
+
+                // Abruptly close the client streams; leaving this scope destroys `sock`.
+                try {
+                    co_await out.close();
+                } catch (...) {}
+                try {
+                    co_await in.close();
+                } catch (...) {}
+                if (streamFailure) {
+                    std::rethrow_exception(streamFailure);
+                }
+            }
+
+            // Publish events so the server's socket writes observe the broken pipe/RST.
+            for (int i = 0; i < 6; ++i) {
+                auto ins = co_await h.docCall(op::POST, P("proj", coll, "insert"),
+                                              "{\"document\":{\"id\":\"disc-" + std::to_string(i) + "\"}}");
+                EXPECT_EQ(ins.status, 200);
+                co_await seastar::sleep(std::chrono::milliseconds(30));
+                const size_t localCnt = h.stores.local().localSubscriberCount();
+                const size_t ownerCnt =
+                    co_await h.stores.invoke_on(owner, [](DocStore& s) { return s.feedSubscriberCount(); });
+                if (localCnt == 0 && ownerCnt == 0) {
+                    break;
+                }
+            }
+            EXPECT_TRUE(co_await waitForZeroSubscribers(h.stores, thisShard, owner))
+                << "Client disconnect must unregister subscriber on both shards";
+        } catch (...) {
+            failure = std::current_exception();
+        }
+
+        h.docdb->beginShutdown();
+        co_await h.stores.invoke_on_all([](DocStore& s) { s.closeSubscribers(); });
+        co_await server->stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
+// Regression for shutdown UAF in SubState::~SubState(): destroying an unused
+// subscribe reply spawns a detached cross-shard unsubscribe that must keep
+// connectionGate_ held until it completes, so an immediate Harness::stop()
+// waits for the cross-shard RPC before stopping DocStore.
+SEASTAR_TEST_F(DocStoreHttpTest, UnusedSubscribeReplyDestroyedRightBeforeStopIsSafe) {
+    const unsigned thisShard = seastar::this_shard_id();
+    const std::string coll = pickCollection("proj", thisShard);
+    const unsigned owner = ownerShard("proj", coll);
+
+    for (int iter = 0; iter < 10; ++iter) {
+        Harness h;
+        co_await h.start();
+        {
+            std::vector<std::unique_ptr<seastar::http::reply>> unusedReplies;
+            for (int i = 0; i < 4; ++i) {
+                auto req = std::make_unique<seastar::http::request>();
+                auto rep = co_await h.docdb->handle(op::GET, P("proj", coll, "subscribe"), std::move(req),
+                                                    std::make_unique<seastar::http::reply>());
+                EXPECT_EQ(static_cast<int>(rep->_status), 200);
+                unusedReplies.push_back(std::move(rep));
+            }
+            EXPECT_EQ(h.stores.local().localSubscriberCount(), 4u);
+            EXPECT_EQ((co_await h.stores.invoke_on(owner, [](DocStore& s) { return s.feedSubscriberCount(); })), 4u);
+            // Leaving this block destroys all 4 unused replies simultaneously,
+            // firing 4 detached cross-shard unsubscribe RPCs right before stop().
+        }
+        // Immediately stop without waiting: docdb->stop() must drain the gate
+        // held by the in-flight cross-shard unsubscribes before stores.stop().
+        co_await h.stop();
+    }
 }

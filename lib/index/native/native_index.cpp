@@ -642,10 +642,12 @@ seastar::future<std::optional<SeriesId128>> NativeIndex::getSeriesId(const std::
 }
 
 seastar::future<std::optional<SeriesMetadata>> NativeIndex::getSeriesMetadata(const SeriesId128& seriesId) {
-    // Check metadata cache synchronously (no coroutine frame on hit)
-    auto cached = seriesMetadataCache_.get(seriesId);
+    // Check metadata cache synchronously (no coroutine frame on hit).
+    // Copy out of the cache — moving from `*cached` would empty the cached
+    // entry's measurement/field/tags in place for all subsequent readers.
+    const SeriesMetadata* cached = seriesMetadataCache_.get(seriesId);
     if (cached) {
-        return seastar::make_ready_future<std::optional<SeriesMetadata>>(std::move(*cached));
+        return seastar::make_ready_future<std::optional<SeriesMetadata>>(*cached);
     }
     return getSeriesMetadataCold(seriesId);
 }
@@ -700,7 +702,11 @@ seastar::future<std::vector<std::pair<SeriesId128, std::optional<SeriesMetadata>
     std::string key;
     key.reserve(1 + 16);
 
+    size_t processed = 0;
     for (const auto& id : seriesIds) {
+        if ((++processed & 0x3FFF) == 0) {
+            co_await seastar::coroutine::maybe_yield();
+        }
         // Inline cache check — avoids coroutine overhead of getSeriesMetadata()
         auto cached = seriesMetadataCache_.get(id);
         if (cached) {

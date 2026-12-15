@@ -723,7 +723,7 @@ void TSM::parseIndexBlocksFromSlice(Slice& indexSlice, TSMIndexEntry& entry, uin
 }
 
 // Lazy load full index entry for a series (single DMA read)
-seastar::future<TSMIndexEntry*> TSM::getFullIndexEntry(const SeriesId128& seriesId) {
+seastar::future<const TSMIndexEntry*> TSM::getFullIndexEntry(const SeriesId128& seriesId) {
     // Step 1: Bloom filter check (fast, in-memory)
     if (!seriesBloomFilter.contains(seriesId.getRawData())) {
         // Definitely not in this file

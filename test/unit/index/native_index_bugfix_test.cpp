@@ -1,12 +1,11 @@
 #include "../../../lib/index/native/native_index.hpp"
 #include "../../../lib/index/schema_update.hpp"
-
 #include "../../seastar_gtest.hpp"
 
 #include <gtest/gtest.h>
-#include <seastar/core/coroutine.hh>
 
 #include <filesystem>
+#include <seastar/core/coroutine.hh>
 #include <unordered_set>
 
 using namespace timestar::index;
@@ -223,8 +222,62 @@ SEASTAR_TEST_F(NativeIndexBugfixTest, DiscoveryCacheDifferentFieldSetsMiss) {
     EXPECT_TRUE(r2.has_value());
 
     // Different field sets should not alias to same pointer
-    EXPECT_NE(r1.value().get(), r2.value().get())
-        << "Different field sets must produce different cache keys";
+    EXPECT_NE(r1.value().get(), r2.value().get()) << "Different field sets must produce different cache keys";
+
+    co_await index.close();
+}
+
+// ---------------------------------------------------------------------------
+// Bug 4: getSeriesMetadata cache hit must copy, not move out of LRUCache
+// ---------------------------------------------------------------------------
+
+SEASTAR_TEST_F(NativeIndexBugfixTest, GetSeriesMetadataCacheHitDoesNotMutateCachedEntry) {
+    NativeIndex index(0);
+    co_await index.open();
+
+    std::map<std::string, std::string> tags{{"host", "a"}, {"region", "us-east"}};
+    auto id = co_await index.getOrCreateSeriesId("meta_cache_bug", tags, "temperature");
+
+    // First call hits seriesMetadataCache_ populated by getOrCreateSeriesId.
+    auto first = co_await index.getSeriesMetadata(id);
+    EXPECT_TRUE(first.has_value());
+    if (first.has_value()) {
+        EXPECT_EQ(first->measurement, "meta_cache_bug");
+        EXPECT_EQ(first->field, "temperature");
+        EXPECT_EQ(first->tags, tags);
+    }
+
+    // Second call must STILL see the exact same cached metadata (not moved-from empty strings/map).
+    auto second = co_await index.getSeriesMetadata(id);
+    EXPECT_TRUE(second.has_value());
+    if (second.has_value()) {
+        EXPECT_EQ(second->measurement, "meta_cache_bug");
+        EXPECT_EQ(second->field, "temperature");
+        EXPECT_EQ(second->tags, tags);
+    }
+
+    // Batch lookup and discovery queries also read seriesMetadataCache_.
+    auto batch = co_await index.getSeriesMetadataBatch({id});
+    EXPECT_EQ(batch.size(), 1u);
+    if (batch.size() == 1u) {
+        EXPECT_TRUE(batch[0].second.has_value());
+        if (batch[0].second.has_value()) {
+            EXPECT_EQ(batch[0].second->measurement, "meta_cache_bug");
+            EXPECT_EQ(batch[0].second->field, "temperature");
+            EXPECT_EQ(batch[0].second->tags, tags);
+        }
+    }
+
+    std::unordered_set<std::string> fieldFilter{"temperature"};
+    auto found = co_await index.findSeriesWithMetadata("meta_cache_bug", {{"host", "a"}}, fieldFilter);
+    EXPECT_TRUE(found.has_value());
+    if (found.has_value()) {
+        EXPECT_EQ(found->size(), 1u);
+        if (found->size() == 1u) {
+            EXPECT_EQ((*found)[0].metadata.field, "temperature");
+            EXPECT_EQ((*found)[0].metadata.tags, tags);
+        }
+    }
 
     co_await index.close();
 }

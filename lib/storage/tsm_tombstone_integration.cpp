@@ -62,7 +62,7 @@ seastar::future<bool> TSM::deleteRange(const SeriesId128& seriesId, uint64_t sta
     // Check if any index blocks overlap with the deletion time range
     bool hasOverlap = false;
     for (const auto& block : indexEntry->indexBlocks) {
-        if (block.minTime < endTime && block.maxTime >= startTime) {
+        if (block.minTime <= endTime && block.maxTime >= startTime) {
             hasOverlap = true;
             break;
         }
