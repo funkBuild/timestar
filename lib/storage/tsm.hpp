@@ -427,7 +427,7 @@ public:
 
     // Lazy loading index methods
     seastar::future<> readSparseIndex();
-    seastar::future<TSMIndexEntry*> getFullIndexEntry(const SeriesId128& seriesId);
+    seastar::future<const TSMIndexEntry*> getFullIndexEntry(const SeriesId128& seriesId);
     // Bulk prefetch: warm the full index cache for multiple series in parallel
     seastar::future<> prefetchFullIndexEntries(const std::vector<SeriesId128>& seriesIds, uint64_t startTime = 0,
                                                uint64_t endTime = UINT64_MAX);

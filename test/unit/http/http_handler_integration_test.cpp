@@ -1600,3 +1600,466 @@ TEST_F(HttpHandlerIntegrationTest, ConcurrentBatchWrites) {
         .join()
         .get();
 }
+
+// ============================================================================
+// 9.  Delete regression tests (time-range, re-insert, single-field, rapid, TSM)
+// ============================================================================
+
+namespace {
+
+struct TypedFieldData {
+    std::vector<uint64_t> timestamps;
+    std::vector<double> values;
+};
+
+struct TypedSeriesData {
+    std::map<std::string, TypedFieldData> fields;
+};
+
+struct TypedQueryResponse {
+    std::string status;
+    std::vector<TypedSeriesData> series;
+};
+
+TypedQueryResponse parseTypedQueryResponse(std::string_view json) {
+    TypedQueryResponse parsed;
+    static constexpr glz::opts kLenient{.error_on_unknown_keys = false};
+    auto ec = glz::read<kLenient>(parsed, json);
+    EXPECT_FALSE(ec) << "Failed to parse query response: " << glz::format_error(ec, json) << "\nBody: " << json;
+    return parsed;
+}
+
+void flushEngineToTsm(seastar::sharded<Engine>& eng, size_t minFiles) {
+    eng.invoke_on_all([](Engine& engine) { return engine.rolloverMemoryStore(); }).get();
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        const size_t files =
+            eng.map_reduce0([](Engine& engine) { return engine.getTSMFileCount(); }, size_t{0}, std::plus<size_t>())
+                .get();
+        if (files >= minFiles) {
+            return;
+        }
+        seastar::sleep(std::chrono::milliseconds(50)).get();
+    }
+    FAIL() << "TSM files did not appear after rollover (expected >= " << minFiles << ")";
+}
+
+}  // namespace
+
+TEST_F(HttpHandlerIntegrationTest, TimeRangeDeletePreservesSurroundingPoints) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+        constexpr size_t N = 12;
+
+        std::string tsArr = "[";
+        std::string valArr = "[";
+        for (size_t i = 0; i < N; ++i) {
+            if (i > 0) {
+                tsArr += ",";
+                valArr += ",";
+            }
+            tsArr += std::to_string(BASE + i * S);
+            valArr += std::to_string(i * 10);
+        }
+        tsArr += "]";
+        valArr += "]";
+
+        auto writeRep = writeHandler
+                            .handleWrite(makeWriteRequest(R"({"measurement":"del_range_m","tags":{"host":"a"},)"
+                                                          R"("fields":{"v":)" +
+                                                          valArr + R"(},"timestamps":)" + tsArr + "}"))
+                            .get();
+        ASSERT_TRUE(isOk(*writeRep)) << writeRep->_content;
+
+        // Delete [ts[4], ts[7]] inclusive using fields array (pattern delete path).
+        auto delRep = deleteHandler
+                          .handleDelete(makeDeleteRequest(R"({"measurement":"del_range_m","tags":{"host":"a"},)"
+                                                          R"("fields":["v"],"startTime":)" +
+                                                          std::to_string(BASE + 4 * S) + R"(,"endTime":)" +
+                                                          std::to_string(BASE + 7 * S) + "}"))
+                          .get();
+        ASSERT_TRUE(isOk(*delRep)) << delRep->_content;
+
+        auto queryRep = queryHandler.handleQuery(makeQueryRequest("avg:del_range_m(v)", BASE, BASE + N * S)).get();
+        ASSERT_TRUE(isOk(*queryRep)) << queryRep->_content;
+
+        auto parsed = parseTypedQueryResponse(queryRep->_content);
+        ASSERT_EQ(parsed.series.size(), 1u) << "Expected 1 surviving series: " << queryRep->_content;
+
+        ASSERT_TRUE(parsed.series[0].fields.contains("v")) << "Field 'v' missing: " << queryRep->_content;
+        const auto& vField = parsed.series[0].fields.at("v");
+
+        const std::vector<size_t> expectedIdx = {0, 1, 2, 3, 8, 9, 10, 11};
+        ASSERT_EQ(vField.timestamps.size(), expectedIdx.size());
+        ASSERT_EQ(vField.values.size(), expectedIdx.size());
+        for (size_t k = 0; k < expectedIdx.size(); ++k) {
+            EXPECT_EQ(vField.timestamps[k], BASE + expectedIdx[k] * S);
+            EXPECT_NEAR(vField.values[k], static_cast<double>(expectedIdx[k] * 10), 1e-6);
+        }
+    })
+        .join()
+        .get();
+}
+
+TEST_F(HttpHandlerIntegrationTest, ReinsertAfterSingleTimestampDelete) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        auto w1 =
+            writeHandler
+                .handleWrite(makeWriteRequest(
+                    R"({"measurement":"del_reinsert_m","tags":{"host":"a"},"fields":{"v":[1,2,3]},"timestamps":[)" +
+                    std::to_string(BASE) + "," + std::to_string(BASE + S) + "," + std::to_string(BASE + 2 * S) + "]}"))
+                .get();
+        ASSERT_TRUE(isOk(*w1)) << w1->_content;
+
+        auto d1 = deleteHandler
+                      .handleDelete(makeDeleteRequest(
+                          R"({"measurement":"del_reinsert_m","tags":{"host":"a"},"fields":["v"],"startTime":)" +
+                          std::to_string(BASE + S) + R"(,"endTime":)" + std::to_string(BASE + S) + "}"))
+                      .get();
+        ASSERT_TRUE(isOk(*d1)) << d1->_content;
+
+        // Verify middle timestamp was deleted and surrounding timestamps remain.
+        {
+            auto q = queryHandler.handleQuery(makeQueryRequest("avg:del_reinsert_m(v)", BASE, BASE + 3 * S)).get();
+            ASSERT_TRUE(isOk(*q)) << q->_content;
+            auto parsed = parseTypedQueryResponse(q->_content);
+            ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+            ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+            const auto& vField = parsed.series[0].fields.at("v");
+            ASSERT_EQ(vField.timestamps.size(), 2u);
+            ASSERT_EQ(vField.values.size(), 2u);
+            EXPECT_EQ(vField.timestamps[0], BASE);
+            EXPECT_EQ(vField.timestamps[1], BASE + 2 * S);
+            EXPECT_NEAR(vField.values[0], 1.0, 1e-6);
+            EXPECT_NEAR(vField.values[1], 3.0, 1e-6);
+        }
+
+        // Re-insert the deleted timestamp with a new value.
+        auto w2 = writeHandler
+                      .handleWrite(makeWriteRequest(
+                          R"({"measurement":"del_reinsert_m","tags":{"host":"a"},"fields":{"v":22},"timestamps":[)" +
+                          std::to_string(BASE + S) + "]}"))
+                      .get();
+        ASSERT_TRUE(isOk(*w2)) << w2->_content;
+
+        auto q2 = queryHandler.handleQuery(makeQueryRequest("avg:del_reinsert_m(v)", BASE, BASE + 3 * S)).get();
+        ASSERT_TRUE(isOk(*q2)) << q2->_content;
+        auto parsed = parseTypedQueryResponse(q2->_content);
+        ASSERT_EQ(parsed.series.size(), 1u) << q2->_content;
+        ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q2->_content;
+        const auto& vField = parsed.series[0].fields.at("v");
+        ASSERT_EQ(vField.timestamps.size(), 3u);
+        ASSERT_EQ(vField.values.size(), 3u);
+        EXPECT_EQ(vField.timestamps[0], BASE);
+        EXPECT_EQ(vField.timestamps[1], BASE + S);
+        EXPECT_EQ(vField.timestamps[2], BASE + 2 * S);
+        EXPECT_NEAR(vField.values[0], 1.0, 1e-6);
+        EXPECT_NEAR(vField.values[1], 22.0, 1e-6);
+        EXPECT_NEAR(vField.values[2], 3.0, 1e-6);
+    })
+        .join()
+        .get();
+}
+
+TEST_F(HttpHandlerIntegrationTest, SingleFieldDeletePreservesSiblingFields) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        auto w = writeHandler
+                     .handleWrite(makeWriteRequest(
+                         R"({"measurement":"del_sib_m","tags":{"dev":"s1"},)"
+                         R"("fields":{"temperature":22.5,"humidity":55.0,"pressure":1013.25},"timestamps":[)" +
+                         std::to_string(BASE) + "]}"))
+                     .get();
+        ASSERT_TRUE(isOk(*w)) << w->_content;
+
+        auto d = deleteHandler
+                     .handleDelete(makeDeleteRequest(
+                         R"({"measurement":"del_sib_m","tags":{"dev":"s1"},"fields":["temperature"]})"))
+                     .get();
+        ASSERT_TRUE(isOk(*d)) << d->_content;
+
+        auto q = queryHandler.handleQuery(makeQueryRequest("avg:del_sib_m()", BASE, BASE + S)).get();
+        ASSERT_TRUE(isOk(*q)) << q->_content;
+
+        auto parsed = parseTypedQueryResponse(q->_content);
+        ASSERT_FALSE(parsed.series.empty()) << q->_content;
+
+        std::map<std::string, double> foundFields;
+        for (const auto& sVal : parsed.series) {
+            for (const auto& [fname, fobj] : sVal.fields) {
+                EXPECT_FALSE(fname.empty()) << "Unexpected empty field name in response: " << q->_content;
+                ASSERT_EQ(fobj.timestamps.size(), 1u);
+                ASSERT_EQ(fobj.values.size(), 1u);
+                EXPECT_EQ(fobj.timestamps[0], BASE);
+                foundFields[fname] = fobj.values[0];
+            }
+        }
+        ASSERT_EQ(foundFields.size(), 2u) << q->_content;
+        EXPECT_TRUE(foundFields.contains("humidity"));
+        EXPECT_TRUE(foundFields.contains("pressure"));
+        EXPECT_FALSE(foundFields.contains("temperature"));
+        EXPECT_NEAR(foundFields["humidity"], 55.0, 1e-6);
+        EXPECT_NEAR(foundFields["pressure"], 1013.25, 1e-6);
+    })
+        .join()
+        .get();
+}
+
+TEST_F(HttpHandlerIntegrationTest, RapidCreateDeleteCreateLeavesFinalWrite) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        for (int i = 0; i < 3; ++i) {
+            auto w = writeHandler
+                         .handleWrite(makeWriteRequest(
+                             R"({"measurement":"del_rapid_m","tags":{"t":"a"},"fields":{"v":)" + std::to_string(i + 1) +
+                             R"(},"timestamps":[)" + std::to_string(BASE + static_cast<uint64_t>(i) * S) + "]}"))
+                         .get();
+            ASSERT_TRUE(isOk(*w)) << w->_content;
+
+            auto d =
+                deleteHandler
+                    .handleDelete(makeDeleteRequest(R"({"measurement":"del_rapid_m","tags":{"t":"a"},"fields":["v"]})"))
+                    .get();
+            ASSERT_TRUE(isOk(*d)) << d->_content;
+        }
+
+        auto wFinal = writeHandler
+                          .handleWrite(makeWriteRequest(
+                              R"({"measurement":"del_rapid_m","tags":{"t":"a"},"fields":{"v":99},"timestamps":[)" +
+                              std::to_string(BASE + 10 * S) + "]}"))
+                          .get();
+        ASSERT_TRUE(isOk(*wFinal)) << wFinal->_content;
+
+        auto q = queryHandler.handleQuery(makeQueryRequest("avg:del_rapid_m(v)", BASE, BASE + 20 * S)).get();
+        ASSERT_TRUE(isOk(*q)) << q->_content;
+
+        auto parsed = parseTypedQueryResponse(q->_content);
+        ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+        ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+        const auto& vField = parsed.series[0].fields.at("v");
+        ASSERT_EQ(vField.timestamps.size(), 1u);
+        ASSERT_EQ(vField.values.size(), 1u);
+        EXPECT_EQ(vField.timestamps[0], BASE + 10 * S);
+        EXPECT_NEAR(vField.values[0], 99.0, 1e-6);
+    })
+        .join()
+        .get();
+}
+
+// Regression for TSM::deleteRange off-by-one (`block.minTime < endTime` skipped
+// tombstones whenever `endTime == block.minTime`).
+TEST_F(HttpHandlerIntegrationTest, TsmFlushedSingleTimestampDeleteAtBlockMinTime) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        auto w =
+            writeHandler
+                .handleWrite(makeWriteRequest(
+                    R"({"measurement":"tsm_del_min_m","tags":{"host":"a"},"fields":{"v":[10,20,30]},"timestamps":[)" +
+                    std::to_string(BASE) + "," + std::to_string(BASE + S) + "," + std::to_string(BASE + 2 * S) + "]}"))
+                .get();
+        ASSERT_TRUE(isOk(*w)) << w->_content;
+
+        flushEngineToTsm(eng.eng, 1);
+
+        // Single-timestamp delete at exact block.minTime (BASE).
+        auto d = deleteHandler
+                     .handleDelete(makeDeleteRequest(
+                         R"({"measurement":"tsm_del_min_m","tags":{"host":"a"},"fields":["v"],"startTime":)" +
+                         std::to_string(BASE) + R"(,"endTime":)" + std::to_string(BASE) + "}"))
+                     .get();
+        ASSERT_TRUE(isOk(*d)) << d->_content;
+
+        auto q = queryHandler.handleQuery(makeQueryRequest("avg:tsm_del_min_m(v)", BASE, BASE + 3 * S)).get();
+        ASSERT_TRUE(isOk(*q)) << q->_content;
+
+        auto parsed = parseTypedQueryResponse(q->_content);
+        ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+        ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+        const auto& vField = parsed.series[0].fields.at("v");
+        ASSERT_EQ(vField.timestamps.size(), 2u) << q->_content;
+        ASSERT_EQ(vField.values.size(), 2u);
+        EXPECT_EQ(vField.timestamps[0], BASE + S);
+        EXPECT_EQ(vField.timestamps[1], BASE + 2 * S);
+        EXPECT_NEAR(vField.values[0], 20.0, 1e-6);
+        EXPECT_NEAR(vField.values[1], 30.0, 1e-6);
+    })
+        .join()
+        .get();
+}
+
+// Regression for TSM::deleteRange off-by-one when a delete range ends exactly
+// at `block.minTime` (startTime < block.minTime && endTime == block.minTime).
+TEST_F(HttpHandlerIntegrationTest, TsmFlushedRangeDeleteEndingAtBlockMinTime) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        auto w =
+            writeHandler
+                .handleWrite(makeWriteRequest(
+                    R"({"measurement":"tsm_del_end_m","tags":{"host":"a"},"fields":{"v":[20,30,40]},"timestamps":[)" +
+                    std::to_string(BASE + 2 * S) + "," + std::to_string(BASE + 3 * S) + "," +
+                    std::to_string(BASE + 4 * S) + "]}"))
+                .get();
+        ASSERT_TRUE(isOk(*w)) << w->_content;
+
+        flushEngineToTsm(eng.eng, 1);
+
+        // Delete [BASE, BASE + 2*S], ending exactly at block.minTime.
+        auto d = deleteHandler
+                     .handleDelete(makeDeleteRequest(
+                         R"({"measurement":"tsm_del_end_m","tags":{"host":"a"},"fields":["v"],"startTime":)" +
+                         std::to_string(BASE) + R"(,"endTime":)" + std::to_string(BASE + 2 * S) + "}"))
+                     .get();
+        ASSERT_TRUE(isOk(*d)) << d->_content;
+
+        auto q = queryHandler.handleQuery(makeQueryRequest("avg:tsm_del_end_m(v)", BASE, BASE + 5 * S)).get();
+        ASSERT_TRUE(isOk(*q)) << q->_content;
+
+        auto parsed = parseTypedQueryResponse(q->_content);
+        ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+        ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+        const auto& vField = parsed.series[0].fields.at("v");
+        ASSERT_EQ(vField.timestamps.size(), 2u) << q->_content;
+        ASSERT_EQ(vField.values.size(), 2u);
+        EXPECT_EQ(vField.timestamps[0], BASE + 3 * S);
+        EXPECT_EQ(vField.timestamps[1], BASE + 4 * S);
+        EXPECT_NEAR(vField.values[0], 30.0, 1e-6);
+        EXPECT_NEAR(vField.values[1], 40.0, 1e-6);
+    })
+        .join()
+        .get();
+}
+
+// Re-inserting timestamps deleted from a flushed TSM file must return the new
+// values both while the re-insert lives in memory and after flushing to a new TSM.
+TEST_F(HttpHandlerIntegrationTest, TsmFlushedDeleteAndReinsert) {
+    seastar::thread([] {
+        ScopedShardedEngine eng;
+        eng.start();
+
+        HttpWriteHandler writeHandler(&eng.eng);
+        HttpDeleteHandler deleteHandler(&eng.eng);
+        HttpQueryHandler queryHandler(&eng.eng);
+
+        constexpr uint64_t BASE = 1700000000000000000ULL;
+        constexpr uint64_t S = 1000000000ULL;
+
+        auto w1 =
+            writeHandler
+                .handleWrite(makeWriteRequest(
+                    R"({"measurement":"tsm_del_reins_m","tags":{"host":"a"},"fields":{"v":[1,2,3]},"timestamps":[)" +
+                    std::to_string(BASE) + "," + std::to_string(BASE + S) + "," + std::to_string(BASE + 2 * S) + "]}"))
+                .get();
+        ASSERT_TRUE(isOk(*w1)) << w1->_content;
+
+        flushEngineToTsm(eng.eng, 1);
+
+        // Delete [BASE, BASE + S] (covers block.minTime and middle point).
+        auto d = deleteHandler
+                     .handleDelete(makeDeleteRequest(
+                         R"({"measurement":"tsm_del_reins_m","tags":{"host":"a"},"fields":["v"],"startTime":)" +
+                         std::to_string(BASE) + R"(,"endTime":)" + std::to_string(BASE + S) + "}"))
+                     .get();
+        ASSERT_TRUE(isOk(*d)) << d->_content;
+
+        // Verify only BASE + 2*S remains.
+        {
+            auto q = queryHandler.handleQuery(makeQueryRequest("avg:tsm_del_reins_m(v)", BASE, BASE + 3 * S)).get();
+            ASSERT_TRUE(isOk(*q)) << q->_content;
+            auto parsed = parseTypedQueryResponse(q->_content);
+            ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+            ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+            const auto& vField = parsed.series[0].fields.at("v");
+            ASSERT_EQ(vField.timestamps.size(), 1u) << q->_content;
+            EXPECT_EQ(vField.timestamps[0], BASE + 2 * S);
+            EXPECT_NEAR(vField.values[0], 3.0, 1e-6);
+        }
+
+        // Re-insert both deleted timestamps with new values.
+        auto w2 =
+            writeHandler
+                .handleWrite(makeWriteRequest(
+                    R"({"measurement":"tsm_del_reins_m","tags":{"host":"a"},"fields":{"v":[11,22]},"timestamps":[)" +
+                    std::to_string(BASE) + "," + std::to_string(BASE + S) + "]}"))
+                .get();
+        ASSERT_TRUE(isOk(*w2)) << w2->_content;
+
+        auto verifyAllThree = [&]() {
+            auto q = queryHandler.handleQuery(makeQueryRequest("avg:tsm_del_reins_m(v)", BASE, BASE + 3 * S)).get();
+            ASSERT_TRUE(isOk(*q)) << q->_content;
+            auto parsed = parseTypedQueryResponse(q->_content);
+            ASSERT_EQ(parsed.series.size(), 1u) << q->_content;
+            ASSERT_TRUE(parsed.series[0].fields.contains("v")) << q->_content;
+            const auto& vField = parsed.series[0].fields.at("v");
+            ASSERT_EQ(vField.timestamps.size(), 3u) << q->_content;
+            ASSERT_EQ(vField.values.size(), 3u);
+            EXPECT_EQ(vField.timestamps[0], BASE);
+            EXPECT_EQ(vField.timestamps[1], BASE + S);
+            EXPECT_EQ(vField.timestamps[2], BASE + 2 * S);
+            EXPECT_NEAR(vField.values[0], 11.0, 1e-6);
+            EXPECT_NEAR(vField.values[1], 22.0, 1e-6);
+            EXPECT_NEAR(vField.values[2], 3.0, 1e-6);
+        };
+
+        // Re-inserted points in memtable + tombstoned TSM on disk.
+        verifyAllThree();
+
+        // Flush re-inserted points to a second TSM file and re-verify.
+        flushEngineToTsm(eng.eng, 2);
+        verifyAllThree();
+    })
+        .join()
+        .get();
+}

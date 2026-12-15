@@ -196,8 +196,8 @@ seastar::future<> testConcurrentSameSeriesDoesNotDoubleInsert(std::string path) 
     // getFullIndexEntry().
     auto [f1, f2] = co_await seastar::when_all(tsm.getFullIndexEntry(seriesId), tsm.getFullIndexEntry(seriesId));
 
-    TSMIndexEntry* ptr1 = f1.get();
-    TSMIndexEntry* ptr2 = f2.get();
+    const TSMIndexEntry* ptr1 = f1.get();
+    const TSMIndexEntry* ptr2 = f2.get();
 
     // Both must be non-null.
     EXPECT_NE(ptr1, nullptr) << "First concurrent call returned null";

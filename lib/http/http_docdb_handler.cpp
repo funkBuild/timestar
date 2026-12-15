@@ -524,11 +524,18 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleSubscribe(std::
     const unsigned owner = timestar::docstore::ownerShard(ns, collection);
 
     Status status = Status::Unavailable;
+    bool ownerOpen = true;
     std::exception_ptr failure;
     try {
-        status = co_await store_->invoke_on(owner, [&ns, &collection, thisShard, subscriberId](DocStore& s) {
-            return s.subscribe(ns, collection, thisShard, subscriberId);
-        });
+        auto [st, isOwnerOpen] =
+            co_await store_->invoke_on(owner, [&ns, &collection, thisShard, subscriberId](DocStore& s) {
+                if (!s.isOpen()) {
+                    return std::pair<Status, bool>{Status::Unavailable, false};
+                }
+                return std::pair<Status, bool>{s.subscribe(ns, collection, thisShard, subscriberId), true};
+            });
+        status = st;
+        ownerOpen = isOwnerOpen;
     } catch (...) {
         failure = std::current_exception();
     }
@@ -537,14 +544,37 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleSubscribe(std::
         if (failure) {
             std::rethrow_exception(failure);
         }
-        replyForStatus(*rep, status,
-                       status == Status::Unavailable ? "Too many change-feed subscribers on this shard" : "");
+        const std::string_view errMsg =
+            status == Status::Unavailable
+                ? ((stopping_ || !local.isOpen() || !ownerOpen) ? "The server is shutting down"
+                                                                : "Too many change-feed subscribers on this shard")
+                : "";
+        replyForStatus(*rep, status, errMsg);
+        co_return rep;
+    }
+
+    // Shutdown may have started while awaiting the cross-shard subscribe RPC.
+    if (stopping_ || subscriber->closed()) {
+        subscriber->close();
+        try {
+            co_await store_->invoke_on(owner, [&ns, &collection, thisShard, subscriberId](DocStore& s) {
+                s.unsubscribe(ns, collection, thisShard, subscriberId);
+            });
+        } catch (...) {
+            timestar::http_log.warn("[DOCDB] Could not unregister change-feed subscriber {} during shutdown",
+                                    subscriberId);
+        }
+        local.unregisterSubscriber(subscriberId);
+        replyForStatus(*rep, Status::Unavailable, "The server is shutting down");
         co_return rep;
     }
 
     // Ensures the subscriber is unregistered on both shards even if Seastar
     // destroys the body writer without invoking it (e.g. client disconnects
-    // while writing headers).
+    // while writing headers). Non-copyable / non-movable so a temporary cannot
+    // be destroyed on the stack and close the live subscriber before write_body
+    // even starts. Holds the connection gate until cleanup (including any
+    // detached cross-shard unsubscribe) finishes.
     struct SubState {
         seastar::sharded<DocStore>* store;
         std::string ns;
@@ -553,7 +583,24 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleSubscribe(std::
         uint64_t subscriberId;
         unsigned thisShard;
         unsigned owner;
+        seastar::gate::holder gate;
         bool cleanedUp = false;
+
+        SubState(seastar::sharded<DocStore>* storeIn, std::string nsIn, std::string collectionIn,
+                 seastar::lw_shared_ptr<FeedSubscriber> subscriberIn, uint64_t subscriberIdIn, unsigned thisShardIn,
+                 unsigned ownerIn, seastar::gate::holder gateIn)
+            : store(storeIn),
+              ns(std::move(nsIn)),
+              collection(std::move(collectionIn)),
+              subscriber(std::move(subscriberIn)),
+              subscriberId(subscriberIdIn),
+              thisShard(thisShardIn),
+              owner(ownerIn),
+              gate(std::move(gateIn)) {}
+        SubState(const SubState&) = delete;
+        SubState& operator=(const SubState&) = delete;
+        SubState(SubState&&) = delete;
+        SubState& operator=(SubState&&) = delete;
 
         ~SubState() {
             if (cleanedUp) {
@@ -563,80 +610,92 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleSubscribe(std::
             subscriber->close();
             store->local().unregisterSubscriber(subscriberId);
             if (store->local().isOpen()) {
-                (void)store
-                    ->invoke_on(owner, [ns = std::move(ns), collection = std::move(collection), thisShard = thisShard,
-                                        subscriberId = subscriberId](
-                                           DocStore& s) { s.unsubscribe(ns, collection, thisShard, subscriberId); })
-                    .handle_exception([](std::exception_ptr) {});
+                try {
+                    (void)store
+                        ->invoke_on(owner, [ns = std::move(ns), collection = std::move(collection),
+                                            thisShard = thisShard, subscriberId = subscriberId](
+                                               DocStore& s) { s.unsubscribe(ns, collection, thisShard, subscriberId); })
+                        .handle_exception([](std::exception_ptr) {})
+                        .finally([g = std::move(gate)] {});
+                } catch (...) {
+                    // Best-effort in destructor; gate is released on exit.
+                }
             }
         }
     };
-    auto sub = seastar::make_lw_shared<SubState>(
-        SubState{store_, std::move(ns), std::move(collection), subscriber, subscriberId, thisShard, owner, false});
+    auto sub = seastar::make_lw_shared<SubState>(store_, std::move(ns), std::move(collection), std::move(subscriber),
+                                                 subscriberId, thisShard, owner, std::move(*gateOpt));
 
     const unsigned heartbeatSec = std::max<uint32_t>(1, cfg.streaming.heartbeat_interval_seconds);
     rep->set_status(status_type::ok);
-    rep->write_body("text/event-stream",
-                    [sub = std::move(sub), heartbeatSec,
-                     gate = std::move(*gateOpt)](seastar::output_stream<char>&& os) mutable -> seastar::future<> {
-                        auto out = std::move(os);
-                        // Only ever flushed, strictly after awaiting a write on `out`.
-                        seastar::output_stream<char>* connOut = sseConnectionStream(out);
-                        try {
-                            co_await out.write("retry: 5000\n\n");
-                            co_await sseFlushToSocket(out, connOut);
+    rep->write_body(
+        "text/event-stream",
+        [sub = std::move(sub), heartbeatSec](seastar::output_stream<char>&& os) mutable -> seastar::future<> {
+            auto out = std::move(os);
+            // Only ever flushed, strictly after awaiting a write on `out`.
+            seastar::output_stream<char>* connOut = sseConnectionStream(out);
+            std::exception_ptr writeError;
+            try {
+                co_await out.write("retry: 5000\n\n");
+                co_await sseFlushToSocket(out, connOut);
 
-                            bool heartbeatDue = false;
-                            seastar::timer<seastar::lowres_clock> heartbeat;
-                            heartbeat.set_callback([&heartbeatDue, subscriber = sub->subscriber] {
-                                heartbeatDue = true;
-                                subscriber->wake();
-                            });
-                            heartbeat.arm_periodic(std::chrono::seconds(heartbeatSec));
+                bool heartbeatDue = false;
+                seastar::timer<seastar::lowres_clock> heartbeat;
+                heartbeat.set_callback([&heartbeatDue, subscriber = sub->subscriber] {
+                    heartbeatDue = true;
+                    subscriber->wake();
+                });
+                heartbeat.arm_periodic(std::chrono::seconds(heartbeatSec));
 
-                            while (!sub->subscriber->closed()) {
-                                if (!sub->subscriber->empty()) {
-                                    // Drain all currently queued events before flushing
-                                    // to the socket once for the batch.
-                                    while (!sub->subscriber->empty()) {
-                                        co_await out.write(HttpDocDbHandler::formatSseEvent(sub->subscriber->pop()));
-                                    }
-                                    co_await sseFlushToSocket(out, connOut);
-                                }
-                                if (heartbeatDue) {
-                                    // Besides keeping intermediaries alive, this write is
-                                    // how a dead client is noticed on a quiet collection.
-                                    heartbeatDue = false;
-                                    co_await out.write(":heartbeat\n\n");
-                                    co_await sseFlushToSocket(out, connOut, /*probeConnection=*/true);
-                                    continue;
-                                }
-                                if (sub->subscriber->empty() && !sub->subscriber->closed()) {
-                                    co_await sub->subscriber->cv().wait();
-                                }
-                            }
-                        } catch (...) {
-                            // The client went away (a write or flush failed) or the store
-                            // is stopping; either way the subscription ends here.
+                while (!sub->subscriber->closed()) {
+                    if (!sub->subscriber->empty()) {
+                        // Drain all currently queued events before flushing
+                        // to the socket once for the batch.
+                        while (!sub->subscriber->empty() && !sub->subscriber->closed()) {
+                            std::string frame = HttpDocDbHandler::formatSseEvent(sub->subscriber->pop());
+                            co_await out.write(frame.data(), frame.size());
                         }
-                        sub->cleanedUp = true;
-                        sub->subscriber->close();
-                        try {
-                            co_await sub->store->invoke_on(
-                                sub->owner, [ns = sub->ns, collection = sub->collection, thisShard = sub->thisShard,
-                                             subscriberId = sub->subscriberId](DocStore& s) {
-                                    s.unsubscribe(ns, collection, thisShard, subscriberId);
-                                });
-                        } catch (...) {
-                            timestar::http_log.warn("[DOCDB] Could not unregister change-feed subscriber {}",
-                                                    sub->subscriberId);
+                        if (sub->subscriber->closed()) {
+                            break;
                         }
-                        sub->store->local().unregisterSubscriber(sub->subscriberId);
-                        try {
-                            co_await out.close();
-                        } catch (...) {}
-                    });
-    rep->_headers["Content-Type"] = "text/event-stream";
+                        co_await sseFlushToSocket(out, connOut);
+                    }
+                    if (heartbeatDue && !sub->subscriber->closed()) {
+                        // Besides keeping intermediaries alive, this write is
+                        // how a dead client is noticed on a quiet collection.
+                        heartbeatDue = false;
+                        co_await out.write(":heartbeat\n\n");
+                        co_await sseFlushToSocket(out, connOut, /*probeConnection=*/true);
+                        continue;
+                    }
+                    if (sub->subscriber->empty() && !sub->subscriber->closed()) {
+                        co_await sub->subscriber->cv().wait();
+                    }
+                }
+            } catch (...) {
+                // The client went away (a write or flush failed); clean up
+                // below and rethrow so Seastar closes the broken connection.
+                writeError = std::current_exception();
+            }
+            sub->cleanedUp = true;
+            sub->subscriber->close();
+            try {
+                co_await sub->store->invoke_on(sub->owner,
+                                               [ns = sub->ns, collection = sub->collection, thisShard = sub->thisShard,
+                                                subscriberId = sub->subscriberId](DocStore& s) {
+                                                   s.unsubscribe(ns, collection, thisShard, subscriberId);
+                                               });
+            } catch (...) {
+                timestar::http_log.warn("[DOCDB] Could not unregister change-feed subscriber {}", sub->subscriberId);
+            }
+            sub->store->local().unregisterSubscriber(sub->subscriberId);
+            try {
+                co_await out.close();
+            } catch (...) {}
+            if (writeError) {
+                std::rethrow_exception(writeError);
+            }
+        });
     rep->_headers["Cache-Control"] = "no-cache";
     co_return rep;
 }

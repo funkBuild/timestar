@@ -228,6 +228,7 @@ public:
     // Ends every change-feed stream whose connection is on this shard.
     void closeSubscribers();
     size_t localSubscriberCount() const { return localSubscribers_.size(); }
+    size_t feedSubscriberCount() const { return feed_.totalSubscribers(); }
 
     // ------------------------------------------------------------------ indexes
     CollectionIndexReport indexReport(std::string_view ns, std::string_view collection);

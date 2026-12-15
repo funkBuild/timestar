@@ -25,6 +25,7 @@
 #include <seastar/core/thread.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/core/with_scheduling_group.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/later.hh>
 #include <unordered_set>
 #include <vector>
@@ -1150,7 +1151,11 @@ seastar::future<Engine::DeleteResult> Engine::deleteByPattern(const DeleteReques
     auto filterAndBuild = [&fieldFilter](const std::vector<SeriesId128>& ids, timestar::index::NativeIndex& idx)
         -> seastar::future<std::vector<std::pair<SeriesId128, std::string>>> {
         std::vector<std::pair<SeriesId128, std::string>> matched;
+        size_t processed = 0;
         for (const auto& seriesId : ids) {
+            if ((++processed & 0x3FFF) == 0) {
+                co_await seastar::coroutine::maybe_yield();
+            }
             auto metadata = co_await idx.getSeriesMetadata(seriesId);
             if (!metadata.has_value())
                 continue;
