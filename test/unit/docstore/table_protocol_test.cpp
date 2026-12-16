@@ -1814,7 +1814,8 @@ SEASTAR_TEST_F(TableProtocolTest, DirectPutsAnswerAsTheGeneralRouteDoes) {
                       ",\"sk\":" + N(1) + "}}");                     // Item twice
         co_await both(item("e", 1, ",\"pk\":" + S("again")) + "}");  // a name twice
         co_await both(item("e", 1) + ",\"junk\":}");                 // not JSON after the item
-        co_await both(item("e", 1, ",\"big\":" + S(std::string(2 * 1024 * 1024, 'x'))) + "}");  // over the item limit
+        co_await both(item("e", 1, ",\"big\":" + S(std::string(timestar::config().docstore.max_item_bytes, 'x'))) +
+                      "}");  // over the item limit
         {
             // A table that does not exist, with an item the direct route accepts.
             const auto direct =

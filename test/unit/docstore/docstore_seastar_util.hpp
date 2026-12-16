@@ -41,7 +41,6 @@ protected:
         removeStoreDirs();
         savedConfig_ = timestar::config();
         auto cfg = savedConfig_;
-        cfg.docstore.enabled = true;
         // Acknowledge once buffered: these tests are about behaviour, and an
         // fsync per write turns a 2,500-write test into half a minute. Tests
         // that are about durability say so and stop/restart the store.

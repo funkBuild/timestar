@@ -4,13 +4,12 @@
 // DynamoDB itself: with a reference instance available, every request here is
 // sent to both and the answers are compared.
 //
-//   TIMESTAR_DOCSTORE_ENABLED=true ./bin/timestar_http_server --port 8086
+//   ./bin/timestar_http_server --port 8086
 //   docker run -p 8011:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory -sharedDb
-//   TIMESTAR_DOCSTORE=1 DYNAMODB_LOCAL_URL=http://localhost:8011 npm test -- dynamodb_api
+//   DYNAMODB_LOCAL_URL=http://localhost:8011 npm test -- dynamodb_api
 //
-// Without TIMESTAR_DOCSTORE=1 the file is skipped. Without DYNAMODB_LOCAL_URL
-// only the tests that need no reference run (transport, namespaces, and the
-// refusals that are this server's own).
+// Without DYNAMODB_LOCAL_URL only the tests that need no reference run
+// (transport, namespaces, and the refusals that are this server's own).
 //
 // Differences that are deliberate, and therefore not compared:
 //   - the order of a Scan (and so its LastEvaluatedKey): compared as sets,
@@ -28,8 +27,7 @@ const PORT = process.env.TIMESTAR_PORT || 8086;
 const BASE_URL = `http://${HOST}:${PORT}`;
 const REFERENCE_URL = process.env.DYNAMODB_LOCAL_URL;
 
-const describeEndpoint = process.env.TIMESTAR_DOCSTORE ? describe : describe.skip;
-const describeDifferential = process.env.TIMESTAR_DOCSTORE && REFERENCE_URL ? describe : describe.skip;
+const describeDifferential = REFERENCE_URL ? describe : describe.skip;
 
 // Unique per run: a namespace here, a table-name prefix on the shared reference.
 const runId = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
@@ -256,7 +254,7 @@ const gsi = (name, hash, range) => ({
 
 // ------------------------------------------------------- without a reference
 
-describeEndpoint('DynamoDB endpoint: transport', () => {
+describe('DynamoDB endpoint: transport', () => {
   const table = `Transport_${runId}`;
 
   beforeAll(async () => {

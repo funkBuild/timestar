@@ -107,10 +107,8 @@ When all tests pass, you should see:
 - **Other C++ suites**: `timestar_perf_test` 46, `timestar_integration_test` 44,
   `timestar_e2e_test` 45, `timestar_http_test` 38 (`timestar_test` is unit + integration + e2e +
   perf in one binary: 4142+)
-- **Jest Tests**: 198 tests from 14 test suites, all passing. The document-store suites are
-  skipped unless asked for: `TIMESTAR_DOCSTORE=1` adds `docstore_api` (18) and the transport half of
-  `dynamodb_api` (5); with `DYNAMODB_LOCAL_URL` as well, all 19 of `dynamodb_api` run — 235 tests in
-  16 suites.
+- **Jest Tests**: 221 tests from 16 test suites, all passing. 14 more, the half of `dynamodb_api`
+  that compares answers with DynamoDB Local, are skipped unless `DYNAMODB_LOCAL_URL` is set (235).
 - **Standalone Tests**: 8 tests, all passing
 - A plain `make` builds every target, including `test/benchmark/*`; `ctest -L benchmark` runs
   those six (the compaction benchmark takes ~4 minutes)
@@ -297,9 +295,9 @@ doubled). The rules that must not drift:
 
 `lib/docstore/` serves keyed tables (`/kv`) and document collections (`/docdb`) — iot-core's
 `DeviceShadow` / `ShadowSyncState` and `DocumentDb` — and, in the same store, DynamoDB-style tables
-(next section). It is **off by default**
-(`[docstore] enabled = true`). API in `docs/api-kv.md` and `docs/api-docdb.md`; the design record,
-including where the build departed from the plan, is `docs/docstore-implementation-plan.md`.
+(next section). It **always runs**: there is no setting that turns it off. API in `docs/api-kv.md` and
+`docs/api-docdb.md`; the design record, including where the build departed from the plan, is
+`docs/docstore-implementation-plan.md`.
 
 It shares nothing with the time-series engine: a separate `seastar::sharded<DocStore>` with its own
 LSM per shard at `shard_N/docstore/`. Both it and `NativeIndex` are clients of **`LsmStore`**
@@ -428,8 +426,7 @@ The rules that must not drift:
 - **The empty sort key is `…/item`, not `…/items/`**: the router drops a trailing slash.
 
 Tests: `./test/timestar_docstore_test -c 2` is a small binary with just these suites (also part of
-`timestar_unit_test`); `TIMESTAR_DOCSTORE=1 npm test -- docstore_api` runs the HTTP suite against a
-server started with `TIMESTAR_DOCSTORE_ENABLED=true` (without the variable it reports as skipped);
+`timestar_unit_test`); `npm test -- docstore_api` runs the HTTP suite against a running server;
 `./test/benchmark/docstore_benchmark -c 1` is the benchmark, and
 `./test/benchmark/docstore_codec_benchmark` times the JSON stages alone (parse, write, verify,
 match, skip) with no reactor or storage.
@@ -551,8 +548,8 @@ The rules that must not drift:
 
 Tests: `./test/timestar_docstore_test -c 2 --gtest_filter='Table*'`; the comparison suite needs a
 reference (`docker run -p 8011:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory
--sharedDb`, then `TIMESTAR_DOCSTORE=1 DYNAMODB_LOCAL_URL=http://localhost:8011 npm test --
-dynamodb_api`; without the URL only the transport tests run).
+-sharedDb`, then `DYNAMODB_LOCAL_URL=http://localhost:8011 npm test -- dynamodb_api`; without the
+URL only the transport tests run).
 
 Measuring: `./test/benchmark/table_benchmark -c 1` reports, per operation, the latency, CPU time
 and allocations of one request at a time and requests per second with 64 in flight (which includes
@@ -570,7 +567,7 @@ The database creates shard directories (`shard_0`, `shard_1`, etc.) under the di
 - `wal/` - Write-ahead log files
 - `tsm/` - TSM data files
 - `native_index/` - NativeIndex files (SSTable + WAL) for metadata and series lookup
-- `docstore/` - Document store files (SSTable + WAL), only when `[docstore] enabled = true`
+- `docstore/` - Document store files (SSTable + WAL)
 
 ## String Type Implementation
 

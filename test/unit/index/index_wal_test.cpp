@@ -136,6 +136,30 @@ SEASTAR_TEST_F(IndexWALTest, SyncMakesAppendsDurableWithoutClose) {
     co_await reader2.close();
 }
 
+// A record several times the size of the write buffer, read back as after a
+// crash. The document store accepts items of 4 MB.
+SEASTAR_TEST_F(IndexWALTest, ARecordLargerThanTheBufferIsReplayed) {
+    const std::string value(4 * 1024 * 1024, 'v');
+    auto wal = co_await IndexWAL::open(self->dir_);
+    IndexWriteBatch before, large, after;
+    before.put("before", "1");
+    large.put("large", value);
+    after.put("after", "2");
+    co_await wal.append(before);
+    co_await wal.append(large);
+    co_await wal.append(after);
+    co_await wal.sync();
+    {
+        auto reader = co_await IndexWAL::open(self->dir_);
+        MemTable mt;
+        EXPECT_EQ(co_await reader.replay(mt), 3u);
+        EXPECT_TRUE(mt.get("large").value_or("") == value);
+        EXPECT_EQ(mt.get("after").value_or(""), "2");
+        co_await reader.close();
+    }
+    co_await wal.close();
+}
+
 // Writers that keep appending while a sync is in flight must share the next
 // round, not run one each. With a plain "needs sync" flag every waiter found
 // the flag set again by somebody else's later append and paid for its own

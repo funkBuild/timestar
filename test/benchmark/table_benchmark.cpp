@@ -344,7 +344,6 @@ seastar::future<> run(Options opt) {
     std::filesystem::remove_all(dataDir);
     auto cfg = timestar::config();
     cfg.server.data_dir = dataDir;
-    cfg.docstore.enabled = true;
     cfg.docstore.wal_sync_mode = opt.sync;
     timestar::setGlobalConfig(cfg);
 

@@ -311,7 +311,7 @@ seastar::future<SnapshotJobStatus> SnapshotManager::createSnapshot(const CreateS
                 includeTsdb = true;
             } else if (c == "docstore") {
                 if (!docstore_) {
-                    throw std::invalid_argument("Component 'docstore' requested but DocStore is not enabled");
+                    throw std::invalid_argument("Component 'docstore' requested but DocStore is not available");
                 }
                 includeDocstore = true;
             } else {

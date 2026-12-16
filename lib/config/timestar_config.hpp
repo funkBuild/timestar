@@ -179,9 +179,9 @@ struct StreamingConfig {
 // The document store: keyed tables and document collections, served from the
 // same process as the time-series engine but with its own LSM instance per
 // shard (shard_N/docstore/) — no shared SSTables, WAL, memtables or caches.
+// Always running: these settings size and tune it, none of them turns it off.
 // See docs/api-kv.md and docs/api-docdb.md.
 struct DocStoreConfig {
-    bool enabled = false;
     // Memtable bytes that trigger a flush, per shard.
     uint64_t write_buffer_size = 16 * 1024 * 1024;
     // Flush once the active WAL holds this many bytes even if the memtable is
@@ -191,7 +191,7 @@ struct DocStoreConfig {
     // Decompressed-block cache for the whole server; divided by shard count.
     uint64_t block_cache_bytes = 64 * 1024 * 1024;
     // Largest single item (document or keyed value) accepted.
-    uint64_t max_item_bytes = 1 * 1024 * 1024;
+    uint64_t max_item_bytes = 4 * 1024 * 1024;
     // Largest request body (insertMany batches).
     uint64_t max_body_bytes = 32 * 1024 * 1024;
     // "always": a write is acknowledged after its WAL record is fsynced
@@ -483,18 +483,17 @@ struct glz::meta<timestar::StreamingConfig> {
 template <>
 struct glz::meta<timestar::DocStoreConfig> {
     using T = timestar::DocStoreConfig;
-    static constexpr auto value =
-        object("enabled", &T::enabled, "write_buffer_size", &T::write_buffer_size, "max_wal_bytes", &T::max_wal_bytes,
-               "block_cache_bytes", &T::block_cache_bytes, "max_item_bytes", &T::max_item_bytes, "max_body_bytes",
-               &T::max_body_bytes, "wal_sync_mode", &T::wal_sync_mode, "page_bytes", &T::page_bytes,
-               "bloom_filter_bits", &T::bloom_filter_bits, "block_size", &T::block_size, "feed_queue_size",
-               &T::feed_queue_size, "max_subscribers_per_shard", &T::max_subscribers_per_shard, "index_mode",
-               &T::index_mode, "index_min_collection_bytes", &T::index_min_collection_bytes, "index_max_per_collection",
-               &T::index_max_per_collection, "index_create_wasted_docs", &T::index_create_wasted_docs,
-               "index_max_selectivity", &T::index_max_selectivity, "index_min_observation_seconds",
-               &T::index_min_observation_seconds, "index_stats_half_life_seconds", &T::index_stats_half_life_seconds,
-               "index_idle_days", &T::index_idle_days, "index_max_candidate_fraction", &T::index_max_candidate_fraction,
-               "index_backfill_chunk_docs", &T::index_backfill_chunk_docs);
+    static constexpr auto value = object(
+        "write_buffer_size", &T::write_buffer_size, "max_wal_bytes", &T::max_wal_bytes, "block_cache_bytes",
+        &T::block_cache_bytes, "max_item_bytes", &T::max_item_bytes, "max_body_bytes", &T::max_body_bytes,
+        "wal_sync_mode", &T::wal_sync_mode, "page_bytes", &T::page_bytes, "bloom_filter_bits", &T::bloom_filter_bits,
+        "block_size", &T::block_size, "feed_queue_size", &T::feed_queue_size, "max_subscribers_per_shard",
+        &T::max_subscribers_per_shard, "index_mode", &T::index_mode, "index_min_collection_bytes",
+        &T::index_min_collection_bytes, "index_max_per_collection", &T::index_max_per_collection,
+        "index_create_wasted_docs", &T::index_create_wasted_docs, "index_max_selectivity", &T::index_max_selectivity,
+        "index_min_observation_seconds", &T::index_min_observation_seconds, "index_stats_half_life_seconds",
+        &T::index_stats_half_life_seconds, "index_idle_days", &T::index_idle_days, "index_max_candidate_fraction",
+        &T::index_max_candidate_fraction, "index_backfill_chunk_docs", &T::index_backfill_chunk_docs);
 };
 
 template <>

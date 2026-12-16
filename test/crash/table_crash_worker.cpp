@@ -397,7 +397,6 @@ int main(int argc, char** argv) {
     const int nth = std::atoi(argv[5]);
     timestar::TimestarConfig cfg;
     cfg.server.data_dir = dir;
-    cfg.docstore.enabled = true;
     cfg.docstore.wal_sync_mode = sync;
     // Small enough that flushes and compactions are part of what gets killed.
     cfg.docstore.write_buffer_size = 256 * 1024;

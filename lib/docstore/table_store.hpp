@@ -348,7 +348,7 @@ private:
     seastar::gate& gate_;
     std::function<int64_t()> nowMs_;
     bool syncAlways_ = true;
-    uint64_t maxItemBytes_ = 1024 * 1024;
+    uint64_t maxItemBytes_ = 4 * 1024 * 1024;
     bool forceParse_ = false;
 
     tsl::robin_map<uint32_t, Live> live_;

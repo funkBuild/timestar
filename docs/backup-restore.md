@@ -238,7 +238,7 @@ s3://<bucket>/<prefix>/
       shard_0/tsm/0_1.tombstone            # Optional TSM tombstone sidecars
       shard_0/native_index/MANIFEST        # Clean v2 CRC-framed index manifest
       shard_0/native_index/wal/idx_*.wal   # Active index WAL (if non-empty)
-      shard_0/docstore/MANIFEST            # Clean v2 CRC-framed docstore manifest (if enabled)
+      shard_0/docstore/MANIFEST            # Clean v2 CRC-framed docstore manifest
       shard_0/docstore/wal/idx_*.wal       # Active docstore WAL (if non-empty)
       shard_count.meta                     # Original shard count (for ShardRebalancer)
       placement.json                       # Original shard placement
@@ -254,7 +254,7 @@ shard_0/
   0000000000.wal # TSDB write-ahead log segments
   tsm/           # Immutable compressed TSM files (.tsm) and optional .tombstone sidecars
   native_index/  # NativeIndex LSM store (MANIFEST, idx_*.sst, wal/idx_*.wal)
-  docstore/      # Document store LSM (MANIFEST, idx_*.sst, wal/idx_*.wal; when [docstore] enabled)
+  docstore/      # Document store LSM (MANIFEST, idx_*.sst, wal/idx_*.wal)
 shard_count.meta
 placement.json
 ```

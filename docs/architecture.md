@@ -107,9 +107,9 @@ Key prefixes separate index types within the LSM-tree:
 
 ## Document Store
 
-An optional second store in the same process (`[docstore] enabled = true`),
-serving [keyed tables](api-kv.md) and [document collections](api-docdb.md). It
-shares no files, memtables or caches with the time-series engine.
+A second store in the same process, always running, serving
+[keyed tables](api-kv.md) and [document collections](api-docdb.md). It shares no
+files, memtables or caches with the time-series engine.
 
 ```
                  connection shard                         owner shard
