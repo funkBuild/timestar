@@ -57,6 +57,13 @@ TEST(PlacementTableTest, CoreForHashEqualsModulo) {
 // ---------------------------------------------------------------------------
 
 TEST(PlacementTableTest, RouteToCoreMatchesManualHash) {
+    // The placement is process-wide. Left at 4 cores, it makes every later test
+    // route work to shards that a 2-shard run does not have.
+    struct RestorePlacement {
+        timestar::PlacementTable saved = timestar::placement();
+        ~RestorePlacement() { timestar::setGlobalPlacement(saved); }
+    } restore;
+
     unsigned N = 4;
     auto pt = timestar::PlacementTable::buildLocal(N);
     timestar::setGlobalPlacement(std::move(pt));

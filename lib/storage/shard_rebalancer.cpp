@@ -28,6 +28,22 @@ namespace fs = std::filesystem;
 
 namespace timestar {
 
+namespace {
+
+RebalanceStepHook rebalanceStepHook = nullptr;
+
+void rebalanceStep(RebalanceStep step) {
+    if (rebalanceStepHook) [[unlikely]] {
+        rebalanceStepHook(step);
+    }
+}
+
+}  // namespace
+
+void setRebalanceStepHook(RebalanceStepHook hook) {
+    rebalanceStepHook = hook;
+}
+
 // ---------------------------------------------------------------------------
 // Construction & path helpers
 // ---------------------------------------------------------------------------
@@ -440,6 +456,7 @@ void ShardRebalancer::moveNativeIndex() {
 void ShardRebalancer::performCutover(unsigned oldShardCount, unsigned newShardCount) {
     // Mark renames started — this is the point of no return
     writeState({RebalancePhase::RenamesStarted, oldShardCount, newShardCount});
+    rebalanceStep(RebalanceStep::RenamesStarted);
 
     // Step 1: Rename old shard dirs to _old
     for (unsigned s = 0; s < oldShardCount; ++s) {
@@ -449,6 +466,7 @@ void ShardRebalancer::performCutover(unsigned oldShardCount, unsigned newShardCo
             fs::rename(src, dst);
         }
     }
+    rebalanceStep(RebalanceStep::OldRenamed);
 
     // Step 2: Rename new staging dirs to final names
     for (unsigned s = 0; s < newShardCount; ++s) {
@@ -468,6 +486,7 @@ void ShardRebalancer::performCutover(unsigned oldShardCount, unsigned newShardCo
     }
 
     writeState({RebalancePhase::Complete, oldShardCount, newShardCount});
+    rebalanceStep(RebalanceStep::Complete);
 }
 
 void ShardRebalancer::completeCutover(unsigned oldShardCount, unsigned newShardCount) {
@@ -610,6 +629,7 @@ seastar::future<> ShardRebalancer::execute(unsigned newShardCount) {
     co_await seastar::async([this, oldShardCount, newShardCount] {
         writeState({RebalancePhase::InProgress, oldShardCount, newShardCount});
         createStagingDirs(newShardCount);
+        rebalanceStep(RebalanceStep::Started);
     });
 
     // Phase A: Process WAL files
@@ -637,6 +657,8 @@ seastar::future<> ShardRebalancer::execute(unsigned newShardCount) {
         }
     }
 
+    rebalanceStep(RebalanceStep::Staged);
+
     // Phase E: Atomic cutover
     engine_log.info("[REBALANCE] Phase E: Performing directory cutover...");
     co_await seastar::async([this, oldShardCount, newShardCount] { performCutover(oldShardCount, newShardCount); });
@@ -646,6 +668,7 @@ seastar::future<> ShardRebalancer::execute(unsigned newShardCount) {
     co_await seastar::async([this, oldShardCount, newShardCount] {
         cleanup(oldShardCount);
         writeShardCountMeta(_dataDir, newShardCount);
+        rebalanceStep(RebalanceStep::CleanedUp);
         removeState();
     });
 

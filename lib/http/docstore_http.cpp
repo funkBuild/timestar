@@ -103,9 +103,13 @@ seastar::output_stream<char>* sseConnectionStream(const seastar::output_stream<c
     if (implPtr == nullptr) {
         return nullptr;
     }
-    // http_chunked_data_sink_impl layout: [vptr][output_stream<char>& _out]
+    // http_chunked_data_sink_impl layout: [data_sink_impl][output_stream<char>& _out].
+    // The base is only a vptr in Release, but Seastar's Debug build adds a
+    // bookkeeping flag to it, so take its size instead of assuming one pointer.
+    constexpr size_t kOutOffset = sizeof(seastar::data_sink_impl);
+    static_assert(kOutOffset % alignof(void*) == 0);
     seastar::output_stream<char>* connectionStream = nullptr;
-    std::memcpy(&connectionStream, static_cast<const char*>(implPtr) + sizeof(void*), sizeof(void*));
+    std::memcpy(&connectionStream, static_cast<const char*>(implPtr) + kOutOffset, sizeof(void*));
     return connectionStream;
 }
 

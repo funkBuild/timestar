@@ -922,11 +922,13 @@ TEST(BackupS3EndToEndTest, LiveEngineAndDocStoreSnapshotUploadDedupAndRestore) {
         EXPECT_NE(item->payload.find("Alice"), std::string::npos);
 
         const unsigned orderShard = docstore::ownerShard("app", "orders");
+        // queryDocuments() keeps references to both across its suspensions.
         const docstore::Matcher allDocs;
+        const docstore::QueryOptions allOptions;
         auto page = docstore
                         .invoke_on(orderShard,
-                                   [&allDocs](docstore::DocStore& ds) {
-                                       return ds.queryDocuments("app", "orders", allDocs, docstore::QueryOptions{});
+                                   [&allDocs, &allOptions](docstore::DocStore& ds) {
+                                       return ds.queryDocuments("app", "orders", allDocs, allOptions);
                                    })
                         .get();
         EXPECT_EQ(page.status, docstore::Status::Ok);
@@ -982,11 +984,13 @@ TEST(BackupS3EndToEndTest, LiveEngineAndDocStoreSnapshotUploadDedupAndRestore) {
         EXPECT_EQ(queryRes.timestamps.back(), 5000u);
 
         const unsigned orderShard = docstore::ownerShard("app", "orders");
+        // queryDocuments() keeps references to both across its suspensions.
         const docstore::Matcher allDocs;
+        const docstore::QueryOptions allOptions;
         auto page = docstore
                         .invoke_on(orderShard,
-                                   [&allDocs](docstore::DocStore& ds) {
-                                       return ds.queryDocuments("app", "orders", allDocs, docstore::QueryOptions{});
+                                   [&allDocs, &allOptions](docstore::DocStore& ds) {
+                                       return ds.queryDocuments("app", "orders", allDocs, allOptions);
                                    })
                         .get();
         EXPECT_EQ(page.status, docstore::Status::Ok);

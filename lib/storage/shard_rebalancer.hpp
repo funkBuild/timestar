@@ -16,6 +16,20 @@ enum class RebalancePhase {
     Complete         // New dirs in place, awaiting cleanup of _old dirs
 };
 
+// Test seam: called at each point of a move where a crash leaves the directory
+// in a different state. The crash tests (test/crash/table_crash_worker.cpp)
+// kill the process from it.
+enum class RebalanceStep : uint8_t {
+    Started,         // marked as in progress, staging directories created
+    Staged,          // every shard's data copied to the new layout
+    RenamesStarted,  // past the point of no return, nothing renamed yet
+    OldRenamed,      // the old directories are out of the way
+    Complete,        // the new ones are in place
+    CleanedUp        // only the state file is left to remove
+};
+using RebalanceStepHook = void (*)(RebalanceStep);
+void setRebalanceStepHook(RebalanceStepHook hook);  // before a move starts
+
 struct RebalanceState {
     RebalancePhase phase = RebalancePhase::None;
     unsigned oldShardCount = 0;
