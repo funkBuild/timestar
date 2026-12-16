@@ -138,7 +138,8 @@ New directory `lib/docstore/`, one `seastar::sharded<DocStore>` started beside
    `foreign_ptr`.
 5. **Config** (`[docstore]` in `timestar_config.hpp`): `enabled` (default
    false; removed in 1.6.4, the store always runs), `write_buffer_size`,
-   `max_wal_bytes` (64 MB), `block_cache_bytes`, `max_item_bytes` (1 MB; largest document observed is 357 KB),
+   `max_wal_bytes` (64 MB), `block_cache_bytes`, `max_item_bytes` (1 MB, then
+   4 MB from 1.6.4; largest document observed is 357 KB),
    `wal_sync_mode`, `page_bytes`. Budgets are added to the startup arena check
    in `NativeIndex::open`'s style.
 6. **Isolation:** own scheduling groups (foreground, background) with

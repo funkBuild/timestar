@@ -166,7 +166,7 @@ Every failure is the canonical body
 | 400 | `INVALID_REQUEST` | bad name or sort key, malformed JSON, malformed or conflicting preconditions |
 | 404 | `NOT_FOUND` | no such item, or not a `/kv` path |
 | 412 | `CONDITION_FAILED` | a conditional write's condition did not hold |
-| 413 | `TOO_LARGE` | the item exceeds `docstore.max_item_bytes` (default 1 MB) |
+| 413 | `TOO_LARGE` | the item exceeds `docstore.max_item_bytes` (default 4 MB) |
 | 503 | `UNAVAILABLE` | the store is shutting down |
 
 ## Operational notes

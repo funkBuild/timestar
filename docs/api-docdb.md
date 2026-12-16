@@ -289,7 +289,7 @@ in the trailer, so the body is still valid JSON and the failure is visible.
 write_buffer_size = 16777216      # memtable bytes per shard before a flush (2x while one is running)
 max_wal_bytes = 67108864          # flush when the WAL reaches this, whatever the memtable holds (2x likewise)
 block_cache_bytes = 67108864      # decompressed-block cache, whole server
-max_item_bytes = 1048576          # largest document / item
+max_item_bytes = 4194304          # largest document / item
 max_body_bytes = 33554432         # largest request body
 wal_sync_mode = "always"          # "always": ack after fsync. "interval": ack once buffered
 page_bytes = 1048576              # size of one page of a streamed result

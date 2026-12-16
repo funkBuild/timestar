@@ -272,6 +272,39 @@ SEASTAR_TEST_F(DocStoreKvTest, RejectsBadAddressesAndOversizeItems) {
     });
 }
 
+// The largest item allowed has to come back from every place it can live.
+SEASTAR_TEST_F(DocStoreKvTest, TheLargestItemSurvivesRestartAndCompaction) {
+    EXPECT_EQ(timestar::DocStoreConfig{}.max_item_bytes, 4u * 1024 * 1024);
+    std::string largest(timestar::config().docstore.max_item_bytes, 'x');
+    for (size_t i = 0; i < largest.size(); i += 997) {
+        largest[i] = static_cast<char>('a' + i % 26);
+    }
+    {
+        DocStore store;
+        co_await store.start();
+        EXPECT_EQ((co_await store.put(addr("p", "largest"), ValueFormat::Opaque, largest)).status, Status::Ok);
+        auto got = co_await store.get(addr("p", "largest"));
+        EXPECT_TRUE(got && got->payload == largest);
+        co_await store.stop();
+    }
+    {
+        DocStore store;
+        co_await store.start();
+        auto got = co_await store.get(addr("p", "largest"));
+        EXPECT_TRUE(got && got->payload == largest) << "after a restart";
+        (void)co_await store.put(addr("p", "small"), ValueFormat::Opaque, "v");
+        co_await store.flush();
+        co_await store.compact();
+        got = co_await store.get(addr("p", "largest"));
+        EXPECT_TRUE(got && got->payload == largest) << "after a compaction";
+        // A page smaller than the item still returns it, and moves on.
+        auto page = co_await store.range("ns", "p", "T", "", std::nullopt, 10, 1024);
+        EXPECT_EQ(page.items.size(), 1u);
+        EXPECT_TRUE(page.more);
+        co_await store.stop();
+    }
+}
+
 SEASTAR_TEST_F(DocStoreKvTest, DataAndRevisionsSurviveRestartFlushAndCompaction) {
     {
         DocStore store;

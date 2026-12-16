@@ -58,8 +58,8 @@ TEST_F(SeastarSectionParseTest, MultipleKeys) {
 // written when it was optional still say `enabled`: they must load, and the
 // tuning beside that key must still apply.
 TEST_F(SeastarSectionParseTest, TheOldDocstoreSwitchIsIgnored) {
-    auto cfg = loadFromContent("[docstore]\nenabled = false\nmax_item_bytes = 4194304\n");
-    EXPECT_EQ(cfg.docstore.max_item_bytes, 4194304u);
+    auto cfg = loadFromContent("[docstore]\nenabled = false\nmax_item_bytes = 2097152\n");
+    EXPECT_EQ(cfg.docstore.max_item_bytes, 2097152u);
     EXPECT_TRUE(cfg.validate().empty());
 
     const std::string dumped = timestar::dumpDefaultConfig();

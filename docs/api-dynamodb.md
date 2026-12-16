@@ -103,7 +103,7 @@ given to `<`, `>` or `BETWEEN` must be a string, number or binary, and
 | `SS` `NS` `BS` | a marked array inside the item | Returned in order (strings and binaries by byte, numbers by value); DynamoDB leaves the order undefined. `ADD` and `DELETE` work on them, as do `contains`, `size`, `=` and `attribute_type`. An operation on a set builds the item, so it costs what the item costs. |
 
 Items are stored as plain JSON, in one canonical form, so that every front-end
-reads the same bytes. An item may be up to `docstore.max_item_bytes` (1 MB by
+reads the same bytes. An item may be up to `docstore.max_item_bytes` (4 MB by
 default) as stored; DynamoDB's own limit is 400 KB.
 
 Key attributes are strings, numbers or binaries. A numeric range key sorts
@@ -184,7 +184,7 @@ Deliberate, and each one either stronger than DynamoDB or refused by name:
 | TTL | deleted within days | gone at the deadline |
 | Scan order | internal hash | key order |
 | `UPDATED_OLD` / `UPDATED_NEW` on a nested path | the updated attributes | the whole top-level attribute (what DynamoDB Local returns; a superset of the nested part) |
-| Item size limit | 400 KB | `docstore.max_item_bytes` (1 MB) |
+| Item size limit | 400 KB | `docstore.max_item_bytes` (4 MB) |
 | Capacity, throttling | provisioned or on demand | none; `ProvisionedThroughput` and `BillingMode` are accepted and ignored |
 | `ItemCount`, `TableSizeBytes` | updated every six hours | always 0 |
 
