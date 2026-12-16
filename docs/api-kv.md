@@ -5,14 +5,8 @@ writes. This is the DynamoDB-shaped half of the document store: it is what
 tables such as iot-core's `DeviceShadow` (`deviceId` + `displayName`) and
 `ShadowSyncState` (`deviceId`) map onto.
 
-The document store is off by default. Enable it in `timestar.toml`:
-
-```toml
-[docstore]
-enabled = true
-```
-
-It runs in the same server process as the time-series engine but shares no
+The document store is always available; nothing has to be enabled. It runs in
+the same server process as the time-series engine but shares no
 storage or memory with it: each shard has its own LSM store under
 `shard_N/docstore/`.
 

@@ -6,14 +6,8 @@ tables with a partition key and an optional range key, items that carry their
 own keys, global secondary indexes, conditional writes, update expressions,
 transactions and TTL.
 
-It is a front-end of the document store, which is off by default:
-
-```toml
-[docstore]
-enabled = true
-```
-
-It shares the document store's per-shard LSM (`shard_N/docstore/`) and nothing
+It is a front-end of the document store and, like it, always available. It
+shares the document store's per-shard LSM (`shard_N/docstore/`) and nothing
 with the time-series engine. The design record is `docs/table-api-plan.md`.
 
 ## Endpoint
@@ -275,7 +269,7 @@ Requests that keep a shard's CPU cost low:
 
   ```bash
   docker run -p 8011:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory -sharedDb
-  TIMESTAR_DOCSTORE=1 DYNAMODB_LOCAL_URL=http://localhost:8011 npm test -- dynamodb_api
+  DYNAMODB_LOCAL_URL=http://localhost:8011 npm test -- dynamodb_api
   DYNAMODB_SEED=7 DYNAMODB_STEPS=2500 ...   # widen the random search
   ```
 

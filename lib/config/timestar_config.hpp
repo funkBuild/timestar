@@ -179,9 +179,9 @@ struct StreamingConfig {
 // The document store: keyed tables and document collections, served from the
 // same process as the time-series engine but with its own LSM instance per
 // shard (shard_N/docstore/) — no shared SSTables, WAL, memtables or caches.
+// Always running: these settings size and tune it, none of them turns it off.
 // See docs/api-kv.md and docs/api-docdb.md.
 struct DocStoreConfig {
-    bool enabled = false;
     // Memtable bytes that trigger a flush, per shard.
     uint64_t write_buffer_size = 16 * 1024 * 1024;
     // Flush once the active WAL holds this many bytes even if the memtable is

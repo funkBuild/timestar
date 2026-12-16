@@ -702,7 +702,6 @@ TEST(BackupS3EndToEndTest, LiveEngineAndDocStoreSnapshotUploadDedupAndRestore) {
 
     TimestarConfig cfg = timestar::config();
     cfg.server.data_dir = srcDataDir;
-    cfg.docstore.enabled = true;
     cfg.backup.s3 = mock.makeS3Config("prod-cluster");
     cfg.backup.delete_local_after_upload = true;
 
@@ -1283,7 +1282,6 @@ TEST(BackupAdversarialTest, ConcurrentWritesAndCompactionDuringBackupLowPause) {
 
     TimestarConfig cfg = timestar::config();
     cfg.server.data_dir = srcDir;
-    cfg.docstore.enabled = true;
     cfg.backup.s3 = mock.makeS3Config("adv-cluster");
     cfg.backup.delete_local_after_upload = true;
     ScopedGlobalConfig guard(cfg);

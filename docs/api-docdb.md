@@ -5,8 +5,8 @@ Mongo-style dialect. This is iot-core's `DocumentDb` API served from TimeStar,
 with the same operations and no index declarations: the server creates and
 removes secondary indexes itself, from the queries it sees.
 
-Enable the document store with `[docstore] enabled = true` (see
-[Keyed Tables](api-kv.md) for what that starts).
+The document store is always available; nothing has to be enabled (see
+[Keyed Tables](api-kv.md) for how it runs beside the time-series engine).
 
 ## Model
 
@@ -286,7 +286,6 @@ in the trailer, so the body is still valid JSON and the failure is visible.
 
 ```toml
 [docstore]
-enabled = true
 write_buffer_size = 16777216      # memtable bytes per shard before a flush (2x while one is running)
 max_wal_bytes = 67108864          # flush when the WAL reaches this, whatever the memtable holds (2x likewise)
 block_cache_bytes = 67108864      # decompressed-block cache, whole server
