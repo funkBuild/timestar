@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/sleep.hh>
 #include <string>
@@ -183,23 +184,26 @@ SEASTAR_TEST_F(TableCrashTest, TheShardCountChangesWithATransactionPending) {
     }
 }
 
-// The move itself is killed, at a few moments, and simply started again.
+// The move itself is killed, at every point that leaves the directory in a
+// different state, and simply started again.
 SEASTAR_TEST_F(TableCrashTest, TheMoveToAnotherShardCountCanBeKilled) {
     EXPECT_EQ(co_await self->run("seed", "always", 2), 0);
     unsigned shards = 2;
-    int interrupted = 0;
-    for (const int after : {150, 250, 350, 450, 600, 800}) {
-        EXPECT_TRUE(self->killed(co_await self->run("run", "always", shards, "intent-durable", 3)));
-        const unsigned next = shards == 2 ? 3 : 2;
-        interrupted +=
-            self->killed(co_await self->run("recover", "always", next, "none", 1, std::chrono::milliseconds(after)));
-        EXPECT_EQ(co_await self->run("verify", "always", next), 0) << "killed after " << after << " ms";
-        if (self->HasFailure()) {
-            co_return;
+    for (const char* step : {"move-started", "move-staged", "move-renames-started", "move-old-renamed", "move-complete",
+                             "move-cleaned-up"}) {
+        for (const unsigned next : {3u, 2u, 1u, 2u}) {
+            // On one shard a transaction has no intent; it dies in its one batch.
+            const char* pending = shards == 1 ? "apply-buffered" : "intent-durable";
+            const std::string where = std::format("{} to {} shards, {}", shards, next, step);
+            EXPECT_TRUE(self->killed(co_await self->run("run", "always", shards, pending, 3))) << where;
+            EXPECT_TRUE(self->killed(co_await self->run("recover", "always", next, step))) << where;
+            EXPECT_EQ(co_await self->run("verify", "always", next), 0) << where;
+            if (self->HasFailure()) {
+                co_return;
+            }
+            shards = next;
         }
-        shards = next;
     }
-    EXPECT_GE(interrupted, 2) << "the moves were over before they could be killed";
 }
 
 // An index that was being built when the process died is finished at start-up,
@@ -207,10 +211,9 @@ SEASTAR_TEST_F(TableCrashTest, TheMoveToAnotherShardCountCanBeKilled) {
 SEASTAR_TEST_F(TableCrashTest, AnIndexBuildCanBeKilled) {
     EXPECT_EQ(co_await self->run("seed", "always", 2), 0);
     EXPECT_TRUE(self->killed(co_await self->run("run", "always", 2, "applied", 200)));
-    for (int round = 0; round < 8; ++round) {
-        const auto after = std::chrono::milliseconds(350 + round * 37);
-        EXPECT_TRUE(self->killed(co_await self->run("reindex", "always", 2, "none", 1, after)));
-        EXPECT_EQ(co_await self->run("verify", "always", 2), 0) << "round " << round;
+    for (int ninths = 1; ninths <= 8; ++ninths) {
+        EXPECT_TRUE(self->killed(co_await self->run("reindex", "always", 2, "none", ninths)));
+        EXPECT_EQ(co_await self->run("verify", "always", 2), 0) << "killed after " << ninths << "/9 of a rebuild";
         if (self->HasFailure()) {
             co_return;
         }

@@ -236,6 +236,8 @@ TEST_F(BugfixSourceInspectionTest, Bug11_LineParserOwnsTags) {
 // The re-lookup goes through withPostingsBitmap(): the cached bitmap is only
 // ever seen inside its synchronous visitor, so no pointer can outlive a
 // suspension even inside this function.
+// The function is in two halves: updateTagHLL itself, which handles a cached
+// sketch and never suspends, and updateTagHLLCold, the coroutine that loads one.
 // ---------------------------------------------------------------------------
 TEST_F(BugfixSourceInspectionTest, Bug12_UpdateTagHllSeedsByKeyNotPointer) {
     std::string hppSrc = readFile(NATIVE_INDEX_HPP_SOURCE_PATH);
@@ -250,7 +252,14 @@ TEST_F(BugfixSourceInspectionTest, Bug12_UpdateTagHllSeedsByKeyNotPointer) {
     std::string cppSrc = readFile(NATIVE_INDEX_SOURCE_PATH);
     ASSERT_FALSE(cppSrc.empty()) << "Could not read native_index.cpp";
 
-    auto fnStart = cppSrc.find("NativeIndex::updateTagHLL");
+    auto hotStart = cppSrc.find("NativeIndex::updateTagHLL(");
+    ASSERT_NE(hotStart, std::string::npos);
+    auto hotEnd = cppSrc.find("\n}\n", hotStart);
+    ASSERT_NE(hotEnd, std::string::npos);
+    EXPECT_EQ(cppSrc.substr(hotStart, hotEnd - hotStart).find("co_await"), std::string::npos)
+        << "updateTagHLL must not suspend; whatever does belongs in updateTagHLLCold";
+
+    auto fnStart = cppSrc.find("NativeIndex::updateTagHLLCold(");
     ASSERT_NE(fnStart, std::string::npos);
     // Bounded by the function's closing brace so the negative checks below
     // cannot match a later function.

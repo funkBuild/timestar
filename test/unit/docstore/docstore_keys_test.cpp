@@ -78,8 +78,10 @@ TEST(DocStoreKeysTest, ItemKeyRoundTrip) {
     EXPECT_EQ(decoded->table, "table");
     EXPECT_EQ(decoded->sortKey, sortKey);
 
-    // A document collection: empty table.
-    auto doc = decodeItemKey(itemKey(partitionPrefix("ns", "coll"), "", "doc-1"));
+    // A document collection: empty table. The decoded views point into the key,
+    // so the key has to outlive them.
+    const auto docKey = itemKey(partitionPrefix("ns", "coll"), "", "doc-1");
+    auto doc = decodeItemKey(docKey);
     ASSERT_TRUE(doc.has_value());
     EXPECT_EQ(doc->table, "");
     EXPECT_EQ(doc->sortKey, "doc-1");

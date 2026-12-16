@@ -563,7 +563,6 @@ void applyEnvironmentOverrides(TimestarConfig& cfg) {
     envU32("TIMESTAR_STREAMING_HEARTBEAT_INTERVAL_SECONDS", cfg.streaming.heartbeat_interval_seconds);
 
     // Document store
-    envBool("TIMESTAR_DOCSTORE_ENABLED", cfg.docstore.enabled);
     envU64("TIMESTAR_DOCSTORE_WRITE_BUFFER_SIZE", cfg.docstore.write_buffer_size);
     envU64("TIMESTAR_DOCSTORE_MAX_WAL_BYTES", cfg.docstore.max_wal_bytes);
     envU64("TIMESTAR_DOCSTORE_BLOCK_CACHE_BYTES", cfg.docstore.block_cache_bytes);

@@ -6,9 +6,10 @@
 //   run      transfers money between accounts in transactions until killed:
 //            by itself at the <nth> occurrence of <step>, or by its parent
 //            (step "none")
-//   reindex  drops and re-creates the accounts' index, over and over, until
-//            killed by its parent
-//   recover  only starts up; <step>/<nth> may kill it in the middle of that
+//   reindex  drops and re-creates the accounts' index a few times, then kills
+//            itself <nth> ninths of the way through doing it once more
+//   recover  only starts up; <step>/<nth> may kill it in the middle of that,
+//            a "move-..." step in the middle of moving to another shard count
 //   verify   starts up and checks the books; exits 0 when they balance
 //
 // Started with another shard count than the data was written with, it moves
@@ -39,6 +40,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -51,6 +53,7 @@
 #include <seastar/core/thread.hh>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace timestar::docstore;
@@ -74,11 +77,27 @@ const std::map<std::string, table::TxnStep> kSteps = {
     {"released", table::TxnStep::Released},
     {"replayed", table::TxnStep::Replayed},
 };
+const std::map<std::string, timestar::RebalanceStep> kMoveSteps = {
+    {"move-started", timestar::RebalanceStep::Started},
+    {"move-staged", timestar::RebalanceStep::Staged},
+    {"move-renames-started", timestar::RebalanceStep::RenamesStarted},
+    {"move-old-renamed", timestar::RebalanceStep::OldRenamed},
+    {"move-complete", timestar::RebalanceStep::Complete},
+    {"move-cleaned-up", timestar::RebalanceStep::CleanedUp},
+};
+std::atomic<int> killMoveStep{-1};
 std::atomic<int> killStep{-1};
 std::atomic<int> killCountdown{0};
 
 void onStep(table::TxnStep step) {
     if (static_cast<int>(step) == killStep.load() && killCountdown.fetch_sub(1) == 1) {
+        ::kill(::getpid(), SIGKILL);
+        std::abort();
+    }
+}
+
+void onMoveStep(timestar::RebalanceStep step) {
+    if (static_cast<int>(step) == killMoveStep.load()) {
         ::kill(::getpid(), SIGKILL);
         std::abort();
     }
@@ -152,14 +171,29 @@ public:
     bool hasIndex() {
         return call("DescribeTable", R"({"TableName":"Accounts"})").body.find("by-branch") != std::string::npos;
     }
-    // Never returns.
-    void reindexForever() {
+    void reindex() {
+        if (hasIndex()) {
+            must("UpdateTable",
+                 R"({"TableName":"Accounts","GlobalSecondaryIndexUpdates":[{"Delete":{"IndexName":"by-branch"}}]})");
+        }
+        must("UpdateTable", kCreateIndex);
+    }
+    // Never returns. The moment of death is a share of how long a round takes
+    // here, not a time: a table has 254 index ids in its life, and a fast
+    // machine uses them all up in a fraction of a second.
+    void reindexUntilKilled(int ninths) {
+        constexpr int kRounds = 3;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRounds; ++i) {
+            reindex();
+        }
+        const auto fatal = (std::chrono::steady_clock::now() - start) / kRounds * ninths / 9;
+        std::thread([fatal] {
+            std::this_thread::sleep_for(fatal);
+            ::kill(::getpid(), SIGKILL);
+        }).detach();
         while (true) {
-            if (hasIndex()) {
-                must("UpdateTable",
-                     R"({"TableName":"Accounts","GlobalSecondaryIndexUpdates":[{"Delete":{"IndexName":"by-branch"}}]})");
-            }
-            must("UpdateTable", kCreateIndex);
+            reindex();
         }
     }
 
@@ -363,7 +397,6 @@ int main(int argc, char** argv) {
     const int nth = std::atoi(argv[5]);
     timestar::TimestarConfig cfg;
     cfg.server.data_dir = dir;
-    cfg.docstore.enabled = true;
     cfg.docstore.wal_sync_mode = sync;
     // Small enough that flushes and compactions are part of what gets killed.
     cfg.docstore.write_buffer_size = 256 * 1024;
@@ -373,6 +406,9 @@ int main(int argc, char** argv) {
         killStep = static_cast<int>(it->second);
         killCountdown = nth;
         table::setTxnStepHook(onStep);
+    } else if (const auto move = kMoveSteps.find(step); move != kMoveSteps.end()) {
+        killMoveStep = static_cast<int>(move->second);
+        timestar::setRebalanceStepHook(onMoveStep);
     } else if (step != "none") {
         return 2;
     }
@@ -385,18 +421,25 @@ int main(int argc, char** argv) {
         return seastar::async([&]() -> int {
             timestar::setGlobalPlacement(timestar::PlacementTable::buildLocal(timestar::shardCount()));
             Worker worker(dir);
-            worker.start();
             int result = 0;
-            if (mode == "seed") {
-                worker.seed();
-            } else if (mode == "run") {
-                worker.transferForever(static_cast<unsigned>(nth));
-            } else if (mode == "reindex") {
-                worker.reindexForever();
-            } else if (mode == "verify") {
-                result = worker.verify(sync == "always");
-            } else if (mode != "recover") {
-                result = 2;
+            try {
+                worker.start();
+                if (mode == "seed") {
+                    worker.seed();
+                } else if (mode == "run") {
+                    worker.transferForever(static_cast<unsigned>(nth));
+                } else if (mode == "reindex") {
+                    worker.reindexUntilKilled(nth);
+                } else if (mode == "verify") {
+                    result = worker.verify(sync == "always");
+                } else if (mode != "recover") {
+                    result = 2;
+                }
+            } catch (const std::exception& e) {
+                // Unwinding past the running stores would abort in ~sharded()
+                // and take the reason with it. Say what went wrong and leave.
+                std::fprintf(stderr, "%s worker failed: %s\n", mode.c_str(), e.what());
+                ::_exit(4);
             }
             worker.stop();
             return result;

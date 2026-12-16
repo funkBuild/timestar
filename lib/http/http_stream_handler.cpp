@@ -433,8 +433,8 @@ StreamingBatch HttpStreamHandler::applyFormulaToBatch(const StreamingBatch& batc
 //   output_stream<char>          { data_sink _fd; ... }   // _fd is the first member
 //   data_sink                    { std::unique_ptr<data_sink_impl> _dsi; }  // sole member
 //   http_chunked_data_sink_impl : data_sink_impl { output_stream<char>& _out; }
-//                                 // data_sink_impl has no data members, so
-//                                 // _out is stored right after the vptr
+//                                 // _out is stored right after the base, whose
+//                                 // size differs between Release and Debug
 //
 // The recovered stream is used ONLY to call flush() strictly sequenced after
 // awaiting writes/flushes on the body stream; while the body writer runs, the

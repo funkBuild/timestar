@@ -54,6 +54,21 @@ TEST_F(SeastarSectionParseTest, MultipleKeys) {
     EXPECT_EQ(cfg.seastar.get("task_quota_ms"), "5");
 }
 
+// The document store (and with it /kv, /docdb and /dynamodb) always runs. Files
+// written when it was optional still say `enabled`: they must load, and the
+// tuning beside that key must still apply.
+TEST_F(SeastarSectionParseTest, TheOldDocstoreSwitchIsIgnored) {
+    auto cfg = loadFromContent("[docstore]\nenabled = false\nmax_item_bytes = 2097152\n");
+    EXPECT_EQ(cfg.docstore.max_item_bytes, 2097152u);
+    EXPECT_TRUE(cfg.validate().empty());
+
+    const std::string dumped = timestar::dumpDefaultConfig();
+    const size_t section = dumped.find("[docstore]");
+    ASSERT_NE(section, std::string::npos);
+    const std::string docstore = dumped.substr(section, dumped.find("\n[", section) - section);
+    EXPECT_EQ(docstore.find("enabled"), std::string::npos) << docstore;
+}
+
 TEST_F(SeastarSectionParseTest, NoSeastarSection) {
     auto cfg = loadFromContent("# no seastar section here\n");
     EXPECT_TRUE(cfg.seastar.settings.empty());

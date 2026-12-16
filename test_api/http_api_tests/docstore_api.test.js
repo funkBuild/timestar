@@ -1,12 +1,10 @@
 // Document store API tests: /kv (keyed tables) and /docdb (document
 // collections), against a running server.
 //
-// The document store is off by default, so these run only when asked for:
+// Against a running server:
 //
-//   TIMESTAR_DOCSTORE_ENABLED=true ./bin/timestar_http_server --port 8086
-//   TIMESTAR_DOCSTORE=1 npm test -- docstore_api
-//
-// Without TIMESTAR_DOCSTORE=1 the whole file reports as skipped.
+//   ./bin/timestar_http_server --port 8086
+//   npm test -- docstore_api
 
 const axios = require('axios');
 const http = require('http');
@@ -14,7 +12,6 @@ const http = require('http');
 const HOST = process.env.TIMESTAR_HOST || 'localhost';
 const PORT = process.env.TIMESTAR_PORT || 8086;
 const BASE_URL = `http://${HOST}:${PORT}`;
-const describeDocstore = process.env.TIMESTAR_DOCSTORE ? describe : describe.skip;
 
 // Unique per run, so reruns against one server do not see each other's data.
 const runId = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
@@ -34,7 +31,7 @@ const post = (path, body) => client.post(path, JSON.stringify(body), { headers: 
 const putJson = (path, body, headers = {}) =>
   client.put(path, JSON.stringify(body), { headers: { 'Content-Type': 'application/json', ...headers } });
 
-describeDocstore('Keyed tables (/kv)', () => {
+describe('Keyed tables (/kv)', () => {
   // A table with no sort key addresses its one item per partition as ".../item".
   const item = (partition, sortKey, table = 'DeviceShadow') =>
     sortKey === ''
@@ -175,7 +172,7 @@ describeDocstore('Keyed tables (/kv)', () => {
   });
 });
 
-describeDocstore('Document collections (/docdb)', () => {
+describe('Document collections (/docdb)', () => {
   const coll = (name, action) => `/docdb/${NS}/${name}/${action}`;
   const insert = (name, documents) => post(coll(name, 'insert'), { documents });
   const query = async (name, q, extra = {}) => json(await post(coll(name, 'query'), { query: q, ...extra }));

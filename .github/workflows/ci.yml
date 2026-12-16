@@ -102,6 +102,22 @@ jobs:
           # -c 2 pins the Seastar shard count so multi-shard tests always run
           # (they FAIL rather than skip when CI=true and smp < 2)
 
+      # The document, keyed-table and DynamoDB APIs have no switch: a server
+      # started with no configuration at all must serve them, and stop cleanly.
+      - name: Document and DynamoDB APIs on an unconfigured server
+        run: |
+          docker run -d --name server -p 8086:8086 \
+            -v ${{ github.workspace }}/build/bin:/app:ro -w /tmp \
+            timestar-deps /app/timestar_http_server -c 2 --memory 2G
+          for i in $(seq 1 60); do curl -fs localhost:8086/health && break; sleep 1; done
+          rc=0
+          (cd test_api && npm install --no-audit --no-fund && npx jest docstore_api dynamodb_api) || rc=$?
+          docker stop -t 30 server
+          code=$(docker inspect -f '{{.State.ExitCode}}' server)
+          if [ "$rc" != 0 ] || [ "$code" != 0 ]; then docker logs server 2>&1 | tail -200; fi
+          echo "tests: $rc, server exit code: $code"
+          [ "$rc" = 0 ] && [ "$code" = 0 ]
+
       - name: Fix cache permissions
         if: always()
         run: sudo chown -R $(id -u):$(id -g) .ccache || true
