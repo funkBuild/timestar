@@ -107,8 +107,8 @@ When all tests pass, you should see:
 - **Other C++ suites**: `timestar_perf_test` 46, `timestar_integration_test` 44,
   `timestar_e2e_test` 45, `timestar_http_test` 38 (`timestar_test` is unit + integration + e2e +
   perf in one binary: 4142+)
-- **Jest Tests**: 221 tests from 16 test suites, all passing. 14 more, the half of `dynamodb_api`
-  that compares answers with DynamoDB Local, are skipped unless `DYNAMODB_LOCAL_URL` is set (235).
+- **Jest Tests**: 222 tests from 16 test suites, all passing. 14 more, the half of `dynamodb_api`
+  that compares answers with DynamoDB Local, are skipped unless `DYNAMODB_LOCAL_URL` is set (236).
 - **Standalone Tests**: 8 tests, all passing
 - A plain `make` builds every target, including `test/benchmark/*`; `ctest -L benchmark` runs
   those six (the compaction benchmark takes ~4 minutes)

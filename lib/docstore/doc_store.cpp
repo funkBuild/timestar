@@ -765,6 +765,79 @@ seastar::future<uint64_t> DocStore::removeRange(std::string_view ns, std::string
 }
 
 // ============================================================================
+// Collections
+// ============================================================================
+
+// A skip scan. A collection's documents are one contiguous key range, so its
+// first key says it exists and the scan then jumps past the rest. Keys sort by
+// virtual shard, then namespace: on a key of another namespace the scan jumps
+// to where `ns` would be next, so a server full of other namespaces' documents
+// costs at most one seek per virtual shard.
+seastar::future<CollectionList> DocStore::listCollections(std::string_view ns) {
+    CollectionList out;
+    if (!open_) {
+        out.status = Status::Unavailable;
+        co_return out;
+    }
+    const auto u16be = [](uint16_t v) {
+        std::string s;
+        s.push_back(static_cast<char>(v >> 8));
+        s.push_back(static_cast<char>(v & 0xFF));
+        return s;
+    };
+    // vshard | ns \0
+    const auto nsStart = [&](uint16_t vshard) {
+        std::string s = u16be(vshard);
+        s.append(ns);
+        s.push_back('\0');
+        return s;
+    };
+    const std::string end = u16be(kVShardCount);  // before the catalogue
+    std::string start = nsStart(0);
+    while (start < end) {
+        std::string key;
+        bool found = false;
+        co_await lsm_.scanRange(start, end, [&](std::string_view k, std::string_view) {
+            key.assign(k);
+            found = true;
+            return false;
+        });
+        if (!found) {
+            break;
+        }
+        const std::string_view view(key);
+        const auto vshard = vshardOfKey(view);
+        const size_t nsEnd = view.find('\0', 2);
+        if (!vshard || nsEnd == std::string_view::npos) {
+            // Not a key of this layout: step over it.
+            start = key;
+            start.push_back('\0');
+        } else if (const int order = view.substr(2, nsEnd - 2).compare(ns); order < 0) {
+            start = nsStart(*vshard);
+        } else if (order > 0) {
+            start = nsStart(static_cast<uint16_t>(*vshard + 1));
+        } else {
+            const size_t nameEnd = view.find('\0', nsEnd + 1);
+            if (nameEnd == std::string_view::npos) {
+                start = key;
+                start.push_back('\0');
+            } else {
+                const std::string_view name = view.substr(nsEnd + 1, nameEnd - nsEnd - 1);
+                // Documents are the items of the unnamed table, which sorts
+                // before every other key of the partition.
+                const auto rest = view.substr(nameEnd + 1);
+                if (rest.size() >= 2 && rest[0] == kKindItem && rest[1] == '\0') {
+                    out.names.emplace_back(name);
+                }
+                start = prefixEnd(view.substr(0, nameEnd + 1));
+            }
+        }
+        co_await seastar::coroutine::maybe_yield();
+    }
+    co_return out;
+}
+
+// ============================================================================
 // Documents
 // ============================================================================
 

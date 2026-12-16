@@ -7,6 +7,7 @@
 //   POST /docdb/{ns}/{collection}/query      {"query":{…}, "limit"?, "after"?, "explain"?}
 //   POST /docdb/{ns}/{collection}/update     {"query":{…}, "update":{…}}
 //   POST /docdb/{ns}/{collection}/delete     {"query":{…}}
+//   GET  /docdb/{ns}                         names of the namespace's collections
 //   GET  /docdb/{ns}/{collection}/subscribe  server-sent change events
 //   GET  /docdb/{ns}/{collection}/indexes    adaptive index state and usage
 //
@@ -57,6 +58,7 @@ private:
     seastar::future<Reply> handleQuery(std::string ns, std::string collection, seastar::sstring body, Reply rep);
     seastar::future<Reply> handleUpdate(std::string ns, std::string collection, seastar::sstring body, Reply rep);
     seastar::future<Reply> handleDelete(std::string ns, std::string collection, seastar::sstring body, Reply rep);
+    seastar::future<Reply> handleCollections(std::string ns, Reply rep);
     seastar::future<Reply> handleIndexes(std::string ns, std::string collection, Reply rep);
     seastar::future<Reply> handleSubscribe(std::string ns, std::string collection, Reply rep);
 

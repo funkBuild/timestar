@@ -163,6 +163,22 @@ they walk.
 Returns the documents it removed. `query` is required; `{}` removes every
 document in the collection.
 
+## List collections
+
+`GET /docdb/{ns}`
+
+```json
+{"status":"success","collections":["valveStates","valves"],"count":2}
+```
+
+Every collection of the namespace that holds at least one document, in name byte
+order. It reads one key per collection, not the documents. A collection exists
+while it has documents, so one that has been emptied is not listed. Keyed tables
+(`/kv`) are not listed.
+
+The list is not a snapshot: a collection created or emptied while it is being
+built may or may not be in it.
+
 ## Change feed
 
 `GET /docdb/{ns}/{collection}/subscribe` — a server-sent event stream of every

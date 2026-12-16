@@ -6,10 +6,12 @@
 #include "request_body.hpp"
 #include "timestar_config.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/timer.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 
 namespace timestar::http {
 
@@ -146,10 +148,18 @@ seastar::future<std::unique_ptr<seastar::http::reply>> HttpDocDbHandler::handle(
         }
     }
 
+    if (segments.size() == 1 && method == op::GET) {
+        if (!timestar::docstore::validName(segments[0])) {
+            replyForStatus(*rep, Status::BadRequest, "ns is 1 to 512 bytes without NUL");
+            co_return rep;
+        }
+        co_return co_await handleCollections(std::move(segments[0]), std::move(rep));
+    }
     if (segments.size() != 3) {
-        replyJson(
-            *rep, status_type::not_found,
-            jsonError("Expected /docdb/{ns}/{collection}/{insert|query|update|delete|subscribe|indexes}", "NOT_FOUND"));
+        replyJson(*rep, status_type::not_found,
+                  jsonError("Expected /docdb/{ns} or "
+                            "/docdb/{ns}/{collection}/{insert|query|update|delete|subscribe|indexes}",
+                            "NOT_FOUND"));
         co_return rep;
     }
     std::string& ns = segments[0];
@@ -432,6 +442,40 @@ seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleDelete(std::str
         co_return rep;
     }
     replyJson(*rep, status_type::ok, writeResultBody(result));
+    co_return rep;
+}
+
+seastar::future<HttpDocDbHandler::Reply> HttpDocDbHandler::handleCollections(std::string ns, Reply rep) {
+    // A namespace's collections are spread over every shard by name.
+    auto all = co_await store_->map_reduce0(
+        [&ns](DocStore& s) { return s.listCollections(ns); }, timestar::docstore::CollectionList{},
+        [](timestar::docstore::CollectionList a, timestar::docstore::CollectionList b) {
+            if (b.status != Status::Ok) {
+                a.status = b.status;
+            }
+            a.names.insert(a.names.end(), b.names.begin(), b.names.end());
+            return a;
+        });
+    if (all.status != Status::Ok) {
+        // Part of a list would read as the whole of it.
+        replyForStatus(*rep, all.status, "The document store is not open");
+        co_return rep;
+    }
+    std::sort(all.names.begin(), all.names.end());
+    std::string out = R"({"status":"success","collections":[)";
+    bool first = true;
+    for (const auto& name : all.names) {
+        if (!first) {
+            out.push_back(',');
+        }
+        first = false;
+        timestar::docstore::appendJsonString(out, name);
+        co_await seastar::coroutine::maybe_yield();
+    }
+    out.append(R"(],"count":)");
+    appendU64(out, all.names.size());
+    out.push_back('}');
+    replyJson(*rep, status_type::ok, std::move(out));
     co_return rep;
 }
 
