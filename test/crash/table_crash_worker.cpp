@@ -385,18 +385,25 @@ int main(int argc, char** argv) {
         return seastar::async([&]() -> int {
             timestar::setGlobalPlacement(timestar::PlacementTable::buildLocal(timestar::shardCount()));
             Worker worker(dir);
-            worker.start();
             int result = 0;
-            if (mode == "seed") {
-                worker.seed();
-            } else if (mode == "run") {
-                worker.transferForever(static_cast<unsigned>(nth));
-            } else if (mode == "reindex") {
-                worker.reindexForever();
-            } else if (mode == "verify") {
-                result = worker.verify(sync == "always");
-            } else if (mode != "recover") {
-                result = 2;
+            try {
+                worker.start();
+                if (mode == "seed") {
+                    worker.seed();
+                } else if (mode == "run") {
+                    worker.transferForever(static_cast<unsigned>(nth));
+                } else if (mode == "reindex") {
+                    worker.reindexForever();
+                } else if (mode == "verify") {
+                    result = worker.verify(sync == "always");
+                } else if (mode != "recover") {
+                    result = 2;
+                }
+            } catch (const std::exception& e) {
+                // Unwinding past the running stores would abort in ~sharded()
+                // and take the reason with it. Say what went wrong and leave.
+                std::fprintf(stderr, "%s worker failed: %s\n", mode.c_str(), e.what());
+                ::_exit(4);
             }
             worker.stop();
             return result;
